@@ -40,3 +40,5 @@ VM_POLL_SECONDS = 3.0
 VM_TUNNEL_SETTLE = 1.5
 VM_CHAT_TIMEOUT = 120.0
 VM_PROBE_SECONDS = 10.0     # VM page: probe libvirt / ssh / server this often
+DUMP_TIMEOUT = 600.0         # moulinette dump (downloads its dataset on first use)
+PICKER_ROWS = 14            # New run picker: rows shown before it scrolls

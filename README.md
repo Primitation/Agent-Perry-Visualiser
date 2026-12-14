@@ -19,31 +19,34 @@ command line.
 
 ## Usage
 
-From the Agent Perry root, after `make install`:
+From the Agent Perry root:
 
 ```sh
-make visual                                        # saved runs
-make visual ARGS="--run cache/mbpp_task.json"      # run the agent live
-make visual ARGS="--run TASK --model-name M --provider-url URL"
-make visual ARGS="--solution results/runs/x/y/solution.json"
-make visual ARGS="--page keys"                     # the key assistant
-make visual ARGS="--summary"                       # no terminal needed
-make visual ARGS="--check-keys"                    # no terminal needed
-make visual ARGS="--page vm"                       # the local LLM VM
-make visual ARGS="--vm create"                     # same, without the viewer
+make visual
 ```
+
+That is all: the first time, it clones this repository into `visual/`.
+Everything happens inside the viewer: `n` on Runs starts a new run (pick a
+task, then a model), the Keys page sets up online keys, and the VM page
+creates a local model. The options below are only shortcuts for scripts
+(`make visual ARGS="..."`):
 
 | Option | Meaning |
 |---|---|
-| `--run TASK_FILE` | start the agent on an MBPP or SWE-bench task and follow it live (the benchmark is read from the task) |
-| `--model-name`, `--provider-url` | as in the agents' CLI (default: `config/models.json`, `.env`) |
+| `--run TASK_FILE` | start the agent on an MBPP or SWE-bench task and follow it live |
+| `--model-name`, `--provider-url` | as in the agents' CLI (default: the project's config) |
 | `--solution FILE` | also show this `solution.json` (repeatable) |
-| `--page runs\|trace\|project\|keys` | page to open first |
+| `--page runs\|trace\|project\|keys\|vm` | page to open first |
 | `--summary` | print one line per saved run, then exit |
 | `--check-keys` | check every API key found, then exit (exit code 1 if one is rejected) |
 | `--vm create\|start\|stop\|tunnel\|status\|repair\|destroy` | manage the local LLM VM without the viewer (`tunnel` stays open until Ctrl+C) |
 
-Saved runs are found in `cache/*.json`, `cache/visual/*.json` (live runs started here), `results/runs/*/*/solution.json`
+The viewer keeps what it makes in its own folder (git-ignored here):
+`runs/` (live runs), `tasks/` (tasks it fetched) and `llm-vm/` (the VM).
+The project itself is never changed, apart from the keys you add to its
+`.env` on the Keys page.
+
+Saved runs are found in `runs/` (live runs started here), the project's `cache/*.json`, `results/runs/*/*/solution.json`
 (the benchmark script) and `evaluations/*/*/*/solution.json` (the
 moulinette). The moulinette's verdict (`validation.log`, `run.json`) is used
 when it is there. The interactive viewer needs Linux or macOS (`termios`)
@@ -71,9 +74,13 @@ and a terminal of at least 60×20. Truecolor is used when
    its model and provider, its verdict, the four budgets as gauges (the
    moulinette's limits from `config/agent_*.json`; yellow with `!` from 80 %,
    red with `✗` over), its requests and retries, any error, and the answer
-   or the patch (`+`/`-` lines in green/red). Enter opens it in Trace. `r`
-   runs the agent again on the same task, live, when the task file sits next
-   to the solution. `s` stops a live run with SIGTERM, as the moulinette's
+   or the patch (`+`/`-` lines in green/red). Enter opens it in Trace. `n`
+   starts a new run: pick a task (the task files found in the project,
+   or a new random one from the moulinette when it sits next to the
+   project), then a model (the project's default and benchmark models;
+   those without a key are greyed out, with where to add one; and the
+   local VM). `r` runs the agent again on the same task, live, when the
+   task file sits next to the solution. `s` stops a live run with SIGTERM, as the moulinette's
    timeout does, so the agent saves its solution and removes its container.
 2. **Trace**: the steps, each with the tools it called and its input
    tokens. A step shows the model's **Thought**, the **Code** the sandbox
@@ -109,6 +116,7 @@ Keys are always masked to their last 4 characters.
 |---|---|
 | `o` | opens the provider's own key page in your browser (OpenRouter, Groq, Google AI Studio, Mistral, Cerebras, Together, NVIDIA, GitHub Models, Cohere) |
 | `a` | paste the key you copied; it is appended to `.env` under the first free name (`GROQ_API_KEY`, then `GROQ_API_KEY_2`, …), mode 600 |
+| `C` | checks every key of every provider |
 | `c` | checks the keys with the provider: the model list (`GET /models`), or OpenRouter's key info, which includes today's free-request count |
 | `g` | OpenRouter only: creates a new key on **your** account through OpenRouter's official key API, then saves it |
 
@@ -129,12 +137,13 @@ belongs to.
 
 Instead of an online key, the agent can use your own model: Qwen3-0.6B in
 a small Debian VM with no graphics, reached through an SSH tunnel. `c`
-creates it in `llm-vm/` at the project root (git-ignored), step by step:
+creates it in the viewer's own `llm-vm/` folder, step by step. The
+project knows nothing about it, not even its key:
 
 1. downloads the Debian 13 cloud image and checks it against Debian's
    `SHA512SUMS`;
-2. makes an SSH key for this VM only, and an API key (`LLM_VM_API_KEY` in
-   `.env`);
+2. makes an SSH key for this VM only, and an API key (`llm-vm/api-key`,
+   mode 600);
 3. writes a cloud-init seed (one `debian` user, SSH key login only, no
    password, automatic security updates) and a 12 GB disk on top of the
    image;
@@ -149,11 +158,11 @@ creates it in `llm-vm/` at the project root (git-ignored), step by step:
    the key is accepted and that a wrong key is refused.
 
 Nothing is reachable from your network. The key is sent to the VM over
-SSH on stdin and is never on a command line. Then:
-
-```sh
-make visual ARGS="--run TASK --model-name qwen3-0.6b --provider-url http://127.0.0.1:8080/v1"
-```
+SSH on stdin and is never on a command line. To use it, pick
+"qwen3-0.6b (local VM)" in a new run (`n` on Runs): the viewer boots the
+VM and opens the tunnel if needed, and gives the key to that run only, as
+`LLM_API_KEY` in its environment (the agent's key for a custom provider
+URL).
 
 | Key | What it does |
 |---|---|

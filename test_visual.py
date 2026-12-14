@@ -142,7 +142,21 @@ class TraceTest(unittest.TestCase):
         self.assertEqual(t.patch_files, ["sympy/a.py"])
 
 
-class RunsTest(unittest.TestCase):
+class ViewerFolders(unittest.TestCase):
+    """Point the viewer's own runs/ and tasks/ at an empty folder."""
+
+    def setUp(self) -> None:
+        self._folders = tempfile.TemporaryDirectory()
+        self._old_dirs = runs.RUNS_DIR, runs.TASKS_DIR
+        runs.RUNS_DIR = Path(self._folders.name) / "runs"
+        runs.TASKS_DIR = Path(self._folders.name) / "tasks"
+
+    def tearDown(self) -> None:
+        runs.RUNS_DIR, runs.TASKS_DIR = self._old_dirs
+        self._folders.cleanup()
+
+
+class RunsTest(ViewerFolders):
     def test_discover_newest_first_and_task_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -573,14 +587,15 @@ def wait_job(machine: vm.LlmVm) -> None:
         time.sleep(0.01)
 
 
-class VmTest(unittest.TestCase):
+class VmBase(unittest.TestCase):
+    """A VM on a fake host (no libvirt, SSH or network)."""
+
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         root = Path(self.tmp.name)
         self.host = FakeHost(root)
-        self.env = keys.EnvFile(root / ".env")
-        self.saved = os.environ.pop(vm.KEY_ENV, None)
-        self.machine = vm.LlmVm(root / "llm-vm", self.env, runner=self.host.run, http=self.host.http,
+        self.project_env = root / ".env"  # must never be touched by the VM
+        self.machine = vm.LlmVm(root / "llm-vm", runner=self.host.run, http=self.host.http,
                                 download=self.host.download, spawn=lambda cmd: FakeTunnel())
         self.machine.port_open = lambda: False  # type: ignore[method-assign]  # never the real host
         self.patch = [("VM_TUNNEL_SETTLE", 0.0), ("VM_POLL_SECONDS", 0.0)]
@@ -591,19 +606,20 @@ class VmTest(unittest.TestCase):
     def tearDown(self) -> None:
         for n, v in self.old.items():
             setattr(vm.consts, n, v)
-        os.environ.pop(vm.KEY_ENV, None)
-        if self.saved is not None:
-            os.environ[vm.KEY_ENV] = self.saved
         self.tmp.cleanup()
 
+
+class VmTest(VmBase):
     def test_create_runs_every_step_and_keeps_the_key_secret(self) -> None:
         self.assertTrue(self.machine.start_job("create"))
         wait_job(self.machine)
         self.assertEqual(self.machine.job_error, "")
         self.assertTrue(all(s.state == vm.DONE for s in self.machine.steps), self.machine.steps)
-        key = self.env.values()[vm.KEY_ENV]
+        key = self.machine.key()
+        assert key is not None
         self.assertTrue(key.startswith("sk-local-"))
-        self.assertEqual((self.machine.paths.root.parent / ".env").stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.machine.paths.api_key.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(self.project_env.exists())  # the project's .env is not the VM's business
         for cmd in self.host.calls:  # the key never appears on a command line
             self.assertNotIn(key, " ".join(cmd))
         self.assertIn(key + "\n", self.host.stdins)  # it goes through stdin
@@ -686,7 +702,7 @@ class VmTest(unittest.TestCase):
         wait_job(self.machine)
         screen = v.draw(130, 34, 0).text()
         self.assertIn("Install llama.cpp + model", screen)
-        self.assertNotIn(self.env.values()[vm.KEY_ENV], screen)
+        self.assertNotIn(str(self.machine.key()), screen)
         v.handle("k")
         deadline = time.monotonic() + 5
         while v.vm_chat is None and time.monotonic() < deadline:
@@ -701,6 +717,102 @@ class VmTest(unittest.TestCase):
             v.draw(w, h, 0)
         self.assertFalse(v.handle("q"))
         self.assertIsNone(self.machine.tunnel)
+
+
+class NewRunTest(ViewerFolders):
+    def test_discover_tasks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write(root / "cache" / "mbpp_task.json", {"task_id": 2, "task_definition": "x"})
+            write(root / "cache" / "swebench_task.json", {"instance_id": "sympy__sympy-1"})
+            write(root / "cache" / "mbpp_solution.json", solution())   # not a task
+            write(runs.TASKS_DIR / "mbpp_new.json", {"task_id": 7, "task_definition": "y"})
+            labels = sorted(t.label for t in runs.discover_tasks(root))
+        self.assertEqual(len(labels), 3)
+        self.assertTrue(any(lb.startswith("swebench · sympy__sympy-1") for lb in labels))
+        self.assertTrue(any(lb.startswith("mbpp · 7") for lb in labels))
+
+    def picker_viewer(self, started: list):
+        from models import ModelChoice, TaskChoice
+        services = FakeServices([]).make()
+        services.tasks = lambda: [TaskChoice("mbpp · 2  (cache/mbpp_task.json)", path="/t.json")]
+        services.models = lambda: [ModelChoice("big (no key)", "big", "https://x/v1", False, "no key"),
+                                   ModelChoice("qwen3-0.6b (local VM)", "qwen3-0.6b", "http://127.0.0.1:8080/v1",
+                                               True, local_vm=True)]
+
+        class Live:
+            title, finished, exit_code, updated, started, ended, trace = "mbpp · t", False, None, 0.0, 0.0, None, None
+            log: list = []
+            state = theme.LIVE
+
+            def poll(self, now):
+                return False
+
+            def elapsed(self, now):
+                return 0.0
+
+            def stop(self):
+                self.finished = True
+
+        def new_run(task, model):
+            started.append((task.path, model.model))
+            return Live()
+        services.new_run = new_run
+        return page.Viewer(services)
+
+    def test_picker_task_then_model(self) -> None:
+        started: list = []
+        v = self.picker_viewer(started)
+        v.handle("n")
+        self.assertEqual((v.overlay, v.pick_stage), ("picker", "task"))
+        self.assertIn("New run · 1/2 task", v.draw(130, 34, 0).text())
+        v.handle(k.ENTER)
+        self.assertEqual(v.pick_stage, "model")
+        self.assertEqual(v.pick, 1)                 # the first usable model is preselected
+        v.handle(k.UP)
+        v.handle(k.ENTER)                           # a model without a key is refused
+        self.assertEqual(v.overlay, "picker")
+        v.handle(k.ESC)
+        self.assertEqual(v.pick_stage, "task")      # Esc goes back one stage
+        v.handle(k.ENTER)
+        v.handle(k.ENTER)
+        self.assertIsNone(v.overlay)
+        deadline = time.monotonic() + 5
+        while v.tab != page.TRACE and time.monotonic() < deadline:
+            v.tick(time.monotonic())
+            time.sleep(0.01)
+        self.assertEqual(started, [("/t.json", "qwen3-0.6b")])
+        self.assertEqual(v.tab, page.TRACE)
+        self.assertIsNotNone(v.live)
+
+    def test_check_all_keys(self) -> None:
+        provs = [Provider("a", "u", ["A"], [KeyEntry("A", "1", ".env")]),
+                 Provider("b", "u", ["B"], [KeyEntry("B", "2", ".env"), KeyEntry("B_2", "3", ".env")])]
+        v = page.Viewer(FakeServices([], provs).make(), start_tab=page.KEYS)
+        v.handle("C")
+        deadline = time.monotonic() + 5
+        while any(e.status != theme.KEY_OK for p in provs for e in p.keys) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(all(e.status == theme.KEY_OK for p in provs for e in p.keys))
+
+
+class LauncherTest(VmBase):
+    def test_vm_model_boots_the_vm_and_passes_the_key(self) -> None:
+        import visualize
+        self.machine.start_job("create")
+        wait_job(self.machine)
+        self.machine.start_job("stop")
+        wait_job(self.machine)
+        env = visualize.Launcher(self.machine)._vm_env()
+        self.assertEqual(env, {"LLM_API_KEY": self.machine.key()})
+        self.assertTrue(self.host.running)          # booted again for the run
+        self.assertIsNotNone(self.machine.tunnel)
+
+    def test_vm_model_without_vm(self) -> None:
+        import bridge
+        import visualize
+        with self.assertRaises(bridge.BridgeError):
+            visualize.Launcher(self.machine)._vm_env()
 
 
 class BridgeTest(unittest.TestCase):

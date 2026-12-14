@@ -9,11 +9,13 @@ from the project root with the project's environment (``make visual``).
 from __future__ import annotations
 
 import importlib
+import subprocess
 import sys
 import tempfile
 import threading
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
+from urllib.parse import urlparse
 
 import consts
 from models import Limits, ProjectInfo, Tool
@@ -160,3 +162,54 @@ def benchmark_of(task_file: str) -> str:
     if "task_definition" in data:
         return "mbpp"
     raise BridgeError(f"{task_file} is not an MBPP or SWE-bench task")
+
+
+# --------------------------------------------------------------- new runs
+def model_options() -> List[Tuple[str, str, str, bool]]:
+    """``(label, model, base URL, has a key)``: the default model, then the
+    benchmark's models (``config/benchmark.json``), without duplicates."""
+    _project()
+    import json
+    import os
+    from agent_smith.config import ModelsConfig
+    models = ModelsConfig.load()
+    model, url = defaults()
+    rows = [(f"{model} (default)", model, url)]
+    try:
+        bench = json.loads((ROOT / "config" / "benchmark.json").read_text(encoding="utf-8"))
+        rows += [(m["label"], m["model"], m["provider_url"]) for m in bench.get("models", [])]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    out, seen = [], set()
+    for label, model, url in rows:
+        if (model, url) in seen:
+            continue
+        seen.add((model, url))
+        provider = models.provider_by_url(url)
+        local = (urlparse(url).hostname or "") in ("localhost", "127.0.0.1", "::1")
+        names = [f"{base}{suffix}" for base in provider.api_key_envs for suffix in [""] + [f"_{i}" for i in range(2, 21)]]
+        out.append((label, model, url, local or any(os.environ.get(n) for n in names)))
+    return out
+
+
+def moulinette_dir() -> Optional[Path]:
+    """The moulinette next to the project (it is not part of it), if any."""
+    folder = ROOT / "moulinette"
+    return folder if (folder / "pyproject.toml").exists() else None
+
+
+def dump_task(benchmark: str, output: Path) -> Path:
+    """Ask the moulinette for a random task (it downloads its dataset on first use)."""
+    folder = moulinette_dir()
+    if folder is None:
+        raise BridgeError("no moulinette folder next to the project")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        proc = subprocess.run(["uv", "run", "moulinette_eval", "dump", benchmark, "--output", str(output)],
+                              cwd=folder, capture_output=True, text=True, timeout=consts.DUMP_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise BridgeError(f"moulinette dump failed: {exc}") from exc
+    if proc.returncode != 0 or not output.exists():
+        last = (proc.stderr or proc.stdout).strip().splitlines()[-1:] or ["no output"]
+        raise BridgeError(f"moulinette dump failed: {last[0]}")
+    return output

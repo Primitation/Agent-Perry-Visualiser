@@ -243,3 +243,24 @@ class ProjectInfo:
     tools: Dict[str, List[Tool]] = field(default_factory=dict)
     errors: Dict[str, str] = field(default_factory=dict)
     loading: List[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class TaskChoice:
+    """A task for a new run: a task file, or a new one from the moulinette."""
+
+    label: str
+    path: str = ""
+    dump: str = ""          # "mbpp" / "swebench": ask the moulinette for a random task
+
+
+@dataclass(frozen=True)
+class ModelChoice:
+    """A model for a new run, and whether it can be used now."""
+
+    label: str
+    model: str
+    url: str
+    ready: bool
+    note: str = ""          # why it is not ready, or where it runs
+    local_vm: bool = False

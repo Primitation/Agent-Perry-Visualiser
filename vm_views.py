@@ -98,7 +98,7 @@ def overview(canvas: Canvas, rect: Rect, machine: vm.LlmVm, chat: Optional[Tuple
         ("Use it", theme.HEADING),
         (f"--model-name {vm.MODEL_ALIAS}", theme.ACCENT),
         (f"--provider-url {vm.base_url()}", theme.ACCENT),
-        (f"key: {vm.KEY_ENV} in .env (sent automatically)", theme.MUTED),
+        ("key: llm-vm/api-key (n on Runs passes it to the agent)", theme.MUTED),
         (f"console: virsh -c {vm.CONNECT} console {vm.NAME}", theme.MUTED),
         ("virt-manager: add the connection \"QEMU/KVM user session\"", theme.MUTED),
     ]

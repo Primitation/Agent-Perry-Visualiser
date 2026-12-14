@@ -1,45 +1,43 @@
 """Agent Perry viewer: watch the agent think, code and observe, step by
-step (saved runs or live), see how the project is built, and set up the
-free-tier API keys it needs, in the terminal.
+step (saved runs or live), see how the project is built, and get it a
+model (free-tier API keys, or a local VM), in the terminal.
 
-Usage (from the Agent Perry root, with its environment)::
+Usage, from the Agent Perry root: ``make visual``. Everything is done
+inside the viewer (n on Runs starts a new run). The options below are
+shortcuts for scripts::
 
-    make visual                                        # saved runs
-    make visual ARGS="--run cache/mbpp_task.json"      # run the agent live
-    make visual ARGS="--run TASK --model-name M --provider-url URL"
-    make visual ARGS="--page keys"                     # the key assistant
-    make visual ARGS="--solution path/to/solution.json"
-    make visual ARGS="--summary"                       # no terminal needed
-    make visual ARGS="--check-keys"                    # no terminal needed
-    make visual ARGS="--page vm"                       # the local LLM VM
-    make visual ARGS="--vm create|start|stop|tunnel|status|destroy"
+    make visual ARGS="--run TASK [--model-name M --provider-url URL]"
+    make visual ARGS="--summary"          # print the runs, no terminal needed
+    make visual ARGS="--check-keys"       # check every API key, no terminal needed
+    make visual ARGS="--vm create|start|stop|tunnel|status|repair|destroy"
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
 import webbrowser
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 import bridge
 import keys
 import runs
 import theme
 import vm
-from models import Provider, Trace
+from models import ModelChoice, Provider, TaskChoice, Trace
 from molecules import fmt_int, fmt_seconds
 from page import KEYS, PROJECT, RUNS, TRACE, VM, Services, Viewer, run_viewer
 
 PAGES = {"runs": RUNS, "trace": TRACE, "project": PROJECT, "keys": KEYS, "vm": VM}
-VM_DIR = bridge.ROOT / "llm-vm"
-LIVE_DIR = bridge.ROOT / "cache" / "visual"
+VM_DIR = runs.HERE / "llm-vm"
 
 
 def parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
-    p = argparse.ArgumentParser(prog="visualize.py", description="Agent Perry viewer (terminal).")
+    p = argparse.ArgumentParser(prog="visualize.py", description="Agent Perry viewer (terminal). "
+                                "Everything is available inside it; these options are shortcuts.")
     p.add_argument("--solution", action="append", default=[], metavar="FILE",
                    help="also show this solution.json (repeatable)")
     p.add_argument("--run", metavar="TASK_FILE", help="run the agent live on this task (MBPP or SWE-bench)")
@@ -58,26 +56,72 @@ def providers() -> List[Provider]:
     return keys.collect(bridge.provider_envs(), keys.EnvFile(bridge.env_path()))
 
 
-def start_live(task_file: str, model: Optional[str], url: Optional[str]) -> runs.LiveRun:
-    bench = bridge.benchmark_of(task_file)
-    LIVE_DIR.mkdir(parents=True, exist_ok=True)
-    out = LIVE_DIR / f"{bench}_{Path(task_file).stem}_solution.json"
-    cmd = bridge.agent_command(bench, task_file, str(out), model, url)
-    live = runs.LiveRun(cmd, str(bridge.ROOT), out, f"{bench} · {Path(task_file).stem}")
-    live.start()
-    return live
+class Launcher:
+    """Starts live runs: picks the task and the model, and readies the VM
+    (boot, tunnel) when its model is chosen. Blocking: call it from a thread."""
+
+    def __init__(self, machine: vm.LlmVm) -> None:
+        self.vm = machine
+
+    def tasks(self) -> List[TaskChoice]:
+        found = runs.discover_tasks(bridge.ROOT)
+        if bridge.moulinette_dir() is not None:
+            found += [TaskChoice("New random MBPP task (moulinette)", dump="mbpp"),
+                      TaskChoice("New random SWE-bench task (moulinette)", dump="swebench")]
+        return found
+
+    def models(self) -> List[ModelChoice]:
+        out = [ModelChoice(label, model, url, ready, "" if ready else "no key: add one on 4 Keys")
+               for label, model, url, ready in bridge.model_options()]
+        made = self.vm.key() is not None
+        out.append(ModelChoice(f"{vm.MODEL_ALIAS} (local VM)", vm.MODEL_ALIAS, vm.base_url(), made,
+                               "starts the VM and its tunnel if needed" if made else "create it first on 5 VM",
+                               local_vm=True))
+        return out
+
+    def new_run(self, task: TaskChoice, model: ModelChoice) -> runs.LiveRun:
+        path = task.path
+        if task.dump:
+            path = str(bridge.dump_task(task.dump, runs.TASKS_DIR / f"{task.dump}_{time.strftime('%Y%m%d-%H%M%S')}.json"))
+        return self.start(path, model.model, model.url)
+
+    def rerun(self, trace: Trace) -> runs.LiveRun:
+        task = runs.task_file_for(trace)
+        if task is None:
+            raise bridge.BridgeError("no task file next to this run: n starts a new run")
+        url = next((s.api_url for s in trace.steps if s.api_url), None)
+        return self.start(str(task), trace.model or None, url)
+
+    def start(self, task_file: str, model: Optional[str], url: Optional[str]) -> runs.LiveRun:
+        bench = bridge.benchmark_of(task_file)
+        env = self._vm_env() if url and url.rstrip("/") == vm.base_url() else {}
+        runs.RUNS_DIR.mkdir(parents=True, exist_ok=True)
+        out = runs.RUNS_DIR / f"{bench}_{Path(task_file).stem}_{time.strftime('%Y%m%d-%H%M%S')}.json"
+        cmd = bridge.agent_command(bench, task_file, str(out), model, url)
+        live = runs.LiveRun(cmd, str(bridge.ROOT), out, f"{bench} · {Path(task_file).stem}", env=env)
+        live.start()
+        return live
+
+    def _vm_env(self) -> Dict[str, str]:
+        """Boot the VM and open the tunnel if needed; the key for the agent."""
+        key = self.vm.key()
+        if key is None:
+            raise bridge.BridgeError("the local VM does not exist yet: create it on 5 VM (c)")
+        st = self.vm.probe()
+        if not st.model:
+            job = "start" if not st.running else "tunnel"
+            self.vm.start_job(job)
+            while self.vm.busy:
+                time.sleep(0.2)
+            if self.vm.job_error:
+                raise bridge.BridgeError(f"VM: {self.vm.job_error}")
+        return {vm.RUN_KEY_ENV: key}
 
 
-def rerun(trace: Trace) -> runs.LiveRun:
-    task = runs.task_file_for(trace)
-    if task is None:
-        raise bridge.BridgeError("no task file next to this run (task.json); use --run TASK_FILE")
-    url = next((s.api_url for s in trace.steps if s.api_url), None)
-    return start_live(str(task), trace.model or None, url)
-
-
-def services(extra: List[str]) -> Services:
+def services(extra: List[str], machine: Optional[vm.LlmVm] = None) -> Services:
     env = keys.EnvFile(bridge.env_path())
+    machine = machine or vm.LlmVm(VM_DIR)
+    launcher = Launcher(machine)
     return Services(
         discover=lambda: runs.discover(bridge.ROOT, extra),
         limits=bridge.limits,
@@ -88,15 +132,18 @@ def services(extra: List[str]) -> Services:
         create_openrouter_key=keys.openrouter_create_key,
         management_key=lambda: bridge_env(keys.OPENROUTER_MANAGEMENT_ENV),
         open_url=_open_url,
-        start_live=rerun,
+        start_live=launcher.rerun,
         key_page=lambda name: keys.help_for(name).page,
-        vm=machine(),
+        vm=machine,
         vm_chat=vm.chat,
+        tasks=launcher.tasks,
+        models=launcher.models,
+        new_run=launcher.new_run,
     )
 
 
 def machine() -> vm.LlmVm:
-    return vm.LlmVm(VM_DIR, keys.EnvFile(bridge.env_path()))
+    return vm.LlmVm(VM_DIR)
 
 
 def vm_command(action: str) -> int:
@@ -144,7 +191,6 @@ def vm_command(action: str) -> int:
 
 
 def bridge_env(name: str) -> Optional[str]:
-    import os
     return os.environ.get(name) or keys.EnvFile(bridge.env_path()).values().get(name) or None
 
 
@@ -193,12 +239,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             return check_all_keys()
         if args.vm:
             return vm_command(args.vm)
-        live = start_live(args.run, args.model_name, args.provider_url) if args.run else None
+        machine_ = machine()
+        live = Launcher(machine_).start(args.run, args.model_name, args.provider_url) if args.run else None
     except bridge.BridgeError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     start = PAGES[args.page] if args.page else (TRACE if live else RUNS)
-    viewer = Viewer(services(args.solution), live=live, start_tab=start)
+    viewer = Viewer(services(args.solution, machine_), live=live, start_tab=start)
     return run_viewer(viewer)
 
 

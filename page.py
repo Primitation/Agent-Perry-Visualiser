@@ -33,7 +33,7 @@ import theme
 import vm_views
 from canvas import Canvas, Rect
 from keymap import Binding, Keymap
-from models import KeyEntry, Limits, ProjectInfo, Provider, Trace
+from models import KeyEntry, Limits, ModelChoice, ProjectInfo, Provider, TaskChoice, Trace
 from runs import LiveRun
 from vm import LlmVm
 
@@ -52,6 +52,7 @@ KEYMAPS = {
     RUNS: Keymap([
         Binding((k.UP, k.DOWN), "move", "Move", "Select a run"),
         Binding((k.ENTER,), "open", "Trace", "Open the selected run step by step (Trace)"),
+        Binding(("n",), "new_run", "New run", "Pick a task and a model, then run the agent live"),
         Binding(("r",), "rerun", "Run again", "Run the agent live again on this run's task"),
         Binding(("s",), "stop", "Stop", "Stop the live run (SIGTERM: it cleans up and saves)"),
         Binding(("u",), "reload", "Reload", "Look for new solution files"),
@@ -73,6 +74,7 @@ KEYMAPS = {
     KEYS: Keymap([
         Binding((k.UP, k.DOWN), "move", "Move", "Select a provider (list) or a key (content)"),
         Binding(("c",), "check", "Check", "Check this provider's keys with the provider"),
+        Binding(("C",), "check_all", "Check all", "Check every key of every provider"),
         Binding(("a",), "add", "Add key", "Paste a key you copied; it is saved to .env"),
         Binding(("o",), "page_open", "Get a key", "Open the provider's key page in the browser"),
         Binding(("g",), "generate", "Generate", "OpenRouter: create a key on your account (official API)"),
@@ -110,6 +112,9 @@ class Services:
     key_page: Callable[[str], str]
     vm: Optional["LlmVm"] = None
     vm_chat: Optional[Callable[[str, str], Tuple[int, str, float]]] = None
+    tasks: Callable[[], List[TaskChoice]] = list
+    models: Callable[[], List[ModelChoice]] = list
+    new_run: Optional[Callable[[TaskChoice, ModelChoice], LiveRun]] = None
 
 
 @dataclass(frozen=True)
@@ -193,7 +198,14 @@ class Viewer:
             "vm_create": self._vm_job("create"), "vm_power": self._vm_power, "vm_tunnel": self._vm_tunnel,
             "vm_chat": self._vm_chat, "vm_repair": self._vm_job("repair"), "vm_destroy": self._vm_destroy,
             "vm_probe": lambda _k: self._vm_probe(force=True),
+            "new_run": self._new_run, "check_all": self._check_all,
         }
+        self.pick_stage = ""                      # "task" or "model" while the picker is open
+        self.pick_tasks: List[TaskChoice] = []
+        self.pick_models: List[ModelChoice] = []
+        self.pick_task: Optional[TaskChoice] = None
+        self._starting: Optional[str] = None      # title of a run being prepared
+        self._started: Optional[LiveRun] = None   # handed over by the worker thread
         self.vm = services.vm
         self.vm_chat: Optional[Tuple[int, str, float]] = None
         self._vm_probing = False
@@ -238,6 +250,9 @@ class Viewer:
         """Apply one key; return False to quit."""
         if self.overlay == "palette":
             return self._palette_key(key)
+        if self.overlay == "picker":
+            self._picker_key(key)
+            return True
         if self.overlay in ("add", "management"):
             self._input_key(key)
             return True
@@ -499,6 +514,71 @@ class Viewer:
         elif len(key) == 1 and key.isprintable():
             self.query += key
 
+    # New run ------------------------------------------------------------
+    def _new_run(self, _key: str) -> None:
+        if self.services.new_run is None:
+            self.say("New runs are not available here")
+            return
+        if self._starting:
+            self.say(f"Already starting {self._starting}…")
+            return
+        if self.live is not None and not self.live.finished:
+            self.say("A live run is going: s stops it")
+            return
+        self.pick_tasks = self.services.tasks()
+        self.pick_models = self.services.models()
+        if not self.pick_tasks:
+            self.say("No task file found (cache/, results/runs/) and no moulinette to get one")
+            return
+        self.overlay, self.pick_stage, self.pick, self.pick_task = "picker", "task", 0, None
+
+    def _picker_key(self, key: str) -> None:
+        items = self.pick_tasks if self.pick_stage == "task" else self.pick_models
+        if key == k.ESC:
+            if self.pick_stage == "model":
+                self.pick_stage, self.pick = "task", self.pick_tasks.index(self.pick_task) if self.pick_task else 0
+            else:
+                self.overlay = None
+        elif key in (k.UP, k.DOWN):
+            self.pick = _clamp(self.pick + (1 if key == k.DOWN else -1), 0, max(0, len(items) - 1))
+        elif key == k.ENTER and items:
+            if self.pick_stage == "task":
+                self.pick_task, self.pick_stage = items[self.pick], "model"
+                self.pick = next((i for i, m in enumerate(self.pick_models) if m.ready), 0)
+                return
+            model = self.pick_models[self.pick]
+            if not model.ready:
+                self.say(f"{model.label}: {model.note}", theme.WARN)
+                return
+            self.overlay = None
+            assert self.pick_task is not None
+            self._launch(self.pick_task, model)
+
+    def _launch(self, task: TaskChoice, model: ModelChoice) -> None:
+        title = task.label.split("  (")[0]
+        self._starting = title
+        self.say(f"Starting {title} with {model.model}…")
+        start = self.services.new_run
+        assert start is not None
+
+        def work() -> None:
+            try:
+                self._started = start(task, model)
+            except Exception as exc:  # noqa: BLE001 - shown, the viewer keeps going
+                self.say(f"{theme.ICON_ERR} {exc}", theme.ERR)
+            finally:
+                self._starting = None
+        threading.Thread(target=work, daemon=True).start()
+
+    def _check_all(self, _key: str) -> None:
+        count = 0
+        for p in self.keys.providers:
+            for entry in p.keys:
+                entry.status = theme.KEY_CHECKING
+                threading.Thread(target=self.services.check_key, args=(p, entry), daemon=True).start()
+                count += 1
+        self.say(f"Checking {count} key(s)…" if count else "No key to check: a adds one")
+
     # VM -----------------------------------------------------------------
     def _vm_ready(self) -> bool:
         if self.vm is None:
@@ -609,6 +689,14 @@ class Viewer:
     def tick(self, now: float) -> bool:
         """Advance what moves by itself; return True if a redraw is due."""
         moving = False
+        if self._started is not None:  # a new run is ready: show it
+            self.live, self._started = self._started, None
+            self.opened, self.run_sel = None, 0
+            self.trace = TraceState(follow=True)
+            self.tab = TRACE
+            moving = True
+        if self._starting:
+            moving = True
         live = self.live
         if live is not None:
             if live.poll(now):
@@ -674,6 +762,8 @@ class Viewer:
             overlays.palette_overlay(canvas, screen, self.query, self.matches(), self.pick)
         elif self.overlay in ("add", "management"):
             self._draw_input(canvas, screen)
+        elif self.overlay == "picker":
+            self._draw_picker(canvas, screen)
         return canvas
 
     def _header(self, canvas: Canvas, rect: Rect) -> None:
@@ -698,6 +788,8 @@ class Viewer:
             return p.name if p else ""
         if self.tab == VM and self.vm is not None:
             return f"{self.vm.job} {theme.ICON_SEP} working" if self.vm.busy else ""
+        if self._starting:
+            return f"starting {self._starting}…"
         if self.tab == RUNS and self.live is not None and not self.live.finished:
             return f"live run {theme.ICON_SEP} {self.live.title}"
         return ""
@@ -771,6 +863,29 @@ class Viewer:
                               self.vm.missing_tools())
         if zones.inspector.w:
             vm_views.log(canvas, zones.inspector, self.vm)
+
+    def _draw_picker(self, canvas: Canvas, screen: Rect) -> None:
+        tasks = self.pick_stage == "task"
+        rows = [(t.label, True, "") for t in self.pick_tasks] if tasks else \
+            [(m.label, m.ready, m.note) for m in self.pick_models]
+        title = "New run · 1/2 task" if tasks else f"New run · 2/2 model · {self.pick_task.label.split('  (')[0]}" \
+            if self.pick_task else "New run"
+        width = min(screen.w - 4, max(60, max(len(r[0]) + len(r[2]) for r in rows) + 10))
+        rect = overlays.popup_rect(screen, width, min(len(rows), consts.PICKER_ROWS) + 5)
+        inner = molecules.frame(canvas, rect, title, True, popup=True)
+        top = molecules.scroll_window(self.pick, len(rows), inner.h - 2)
+        for i, (label, ready, note) in enumerate(rows[top:top + inner.h - 2]):
+            y, index = inner.y + i, top + i
+            if index == self.pick:
+                molecules.list_row(canvas, inner, y, label, True, True)
+            else:
+                canvas.put(inner.x, y, molecules.truncate(label, inner.w), (theme.POPUP if ready
+                           else theme.FAINT.on(theme.RAISED)))
+            if note:
+                style = theme.SELECTED_FOCUSED if index == self.pick else theme.MUTED.on(theme.RAISED)
+                canvas.put(inner.x + inner.w - len(note), y, note, style)
+        hint = "↑ ↓ choose · Enter " + ("next" if tasks else "run") + " · Esc " + ("cancel" if tasks else "back")
+        canvas.put(inner.x, inner.y + inner.h - 1, molecules.truncate(hint, inner.w), theme.MUTED.on(theme.RAISED))
 
     def _draw_input(self, canvas: Canvas, screen: Rect) -> None:
         p = self._provider()

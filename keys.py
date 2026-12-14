@@ -55,8 +55,6 @@ CATALOG: Dict[str, KeyHelp] = {
                       "GitHub Models: a token with the models:read permission"),
     "cohere": KeyHelp("https://dashboard.cohere.com/api-keys", FREE_NOTE),
     "ollama": KeyHelp("https://ollama.com/download", "local models: no key needed"),
-    "llm-vm": KeyHelp("", "your own Qwen3-0.6B in a local VM: the VM page (5) creates it, its key and "
-                          "the tunnel. Or use any online provider above."),
 }
 
 

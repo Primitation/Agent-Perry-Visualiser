@@ -2,13 +2,15 @@
 behind llama.cpp's OpenAI-compatible server, reached through an SSH tunnel.
 
 This is one way to get a model for the agent; an online provider's key
-(Keys page) is the other. Everything lives in ``llm-vm/`` at the project
-root (git-ignored) and in libvirt's *user session* (``qemu:///session``):
-no root, and virt-manager shows the VM once that connection is added.
+(Keys page) is the other. The project knows nothing about it: everything
+lives in the viewer's own ``llm-vm/`` folder (its key included) and in
+libvirt's *user session* (``qemu:///session``): no root, and virt-manager
+shows the VM once that connection is added. Runs started from the viewer
+on the VM's model get the key as ``LLM_API_KEY`` in their environment.
 
 Nothing is reachable from the network: SSH is forwarded on 127.0.0.1 only,
 the LLM listens on the VM's own 127.0.0.1, and the tunnel binds 127.0.0.1.
-The server requires an API key generated here and kept in ``.env``.
+The server requires an API key generated here (``llm-vm/api-key``, 0600).
 
 Commands go through a ``Runner`` so tests run without libvirt or SSH.
 """
@@ -36,7 +38,7 @@ import consts
 # --------------------------------------------------------------- what is installed
 CONNECT = "qemu:///session"
 NAME = "agent-perry-llm"
-KEY_ENV = "LLM_VM_API_KEY"
+RUN_KEY_ENV = "LLM_API_KEY"   # how the agent receives the key for a custom URL
 MODEL_ALIAS = "qwen3-0.6b"
 
 IMAGE_URL = "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2"
@@ -80,6 +82,10 @@ class Paths:
     @property
     def known_hosts(self) -> Path:
         return self.root / "ssh" / "known_hosts"
+
+    @property
+    def api_key(self) -> Path:
+        return self.root / "api-key"
 
     @property
     def log(self) -> Path:
@@ -271,12 +277,11 @@ START_STEPS = ["Boot", "Wait for SSH", "Open tunnel", "Test the key"]
 class LlmVm:
     """The VM, its tunnel and the job running on it (one at a time)."""
 
-    def __init__(self, root: Path, env_file, runner: Runner = run_command,
+    def __init__(self, root: Path, runner: Runner = run_command,
                  http: Optional[Callable[[str, str], Tuple[int, str]]] = None,
                  download: Optional[Callable[[str, Path, Callable[[str], None]], None]] = None,
                  spawn: Callable[[List[str]], subprocess.Popen] = None):  # type: ignore[assignment]
         self.paths = Paths(root)
-        self.env = env_file
         self.run = runner
         self.http = http or _http_get
         self.download = download or _download
@@ -302,7 +307,10 @@ class LlmVm:
         return bool(self.job) and not self.job_error and any(s.state in (TODO, RUNNING) for s in self.steps)
 
     def key(self) -> Optional[str]:
-        return os.environ.get(KEY_ENV) or self.env.values().get(KEY_ENV) or None
+        try:
+            return self.paths.api_key.read_text(encoding="utf-8").strip() or None
+        except OSError:
+            return None
 
     def port_open(self) -> bool:
         """Something listens on the tunnel's local end."""
@@ -433,8 +441,11 @@ class LlmVm:
     def _api_key(self, step: Step) -> Optional[str]:
         if self.key():
             return SKIPPED
-        name = self.env.add(KEY_ENV, "sk-local-" + secrets.token_urlsafe(32))
-        step.detail = f"saved as {name} in .env"
+        self.paths.root.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.paths.api_key, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write("sk-local-" + secrets.token_urlsafe(32) + "\n")
+        step.detail = "saved in llm-vm/api-key"
         return None
 
     def _seed(self, step: Step) -> Optional[str]:
@@ -480,7 +491,7 @@ class LlmVm:
     def _provision(self, step: Step) -> Optional[str]:
         key = self.key()
         if not key:
-            raise RuntimeError(f"{KEY_ENV} is missing from .env")
+            raise RuntimeError("llm-vm/api-key is missing: create the VM again")
         self._must(ssh(self.paths, "sudo install -m 600 /dev/stdin /root/llm-vm.key"), key + "\n", 30)
         out = self._must(ssh(self.paths, "sudo bash -s"), provision_script(), consts.VM_PROVISION_TIMEOUT)
         for line in out.splitlines()[-6:]:
@@ -537,7 +548,7 @@ class LlmVm:
 
     def _remove_files(self, step: Step) -> Optional[str]:
         """Everything but the downloaded base image (kept for the next create)."""
-        for path in (self.paths.disk, self.paths.seed, self.paths.known_hosts):
+        for path in (self.paths.disk, self.paths.seed, self.paths.known_hosts, self.paths.api_key):
             if path.exists():
                 path.unlink()
         shutil.rmtree(self.paths.cloud_init, ignore_errors=True)

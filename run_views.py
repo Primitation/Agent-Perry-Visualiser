@@ -34,7 +34,7 @@ def run_list(canvas: Canvas, rect: Rect, traces: Sequence[Trace], live: Optional
     if not count:
         molecules.centered(canvas, inner, [
             ("No run found.", theme.MUTED),
-            ("Run an agent, or open one with --solution FILE", theme.ACCENT)])
+            ("n starts a new run", theme.ACCENT)])
         return
     rows: List[tuple] = []
     if live:

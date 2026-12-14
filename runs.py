@@ -8,6 +8,7 @@ the moulinette will get. The agent's progress log (stderr) is kept too.
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -15,23 +16,55 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
-from typing import Deque, Iterable, List, Optional
+from typing import Deque, Dict, Iterable, List, Optional
 
 import consts
 import theme
-from models import Trace
+from models import TaskChoice, Trace
 
 #: Where solution files are looked for, relative to the project root.
-SEARCH = ("cache/*.json", "cache/visual/*.json", "results/runs/*/*/solution.json", "evaluations/*/*/*/solution.json")
+SEARCH = ("cache/*.json", "results/runs/*/*/solution.json", "evaluations/*/*/*/solution.json")
+TASKS = ("cache/*task*.json", "results/runs/*/*/task.json", "evaluations/*/*/*/task.json")
+#: The viewer's own folders (inside its clone, git-ignored there).
+HERE = Path(__file__).resolve().parent
+RUNS_DIR = HERE / "runs"
+TASKS_DIR = HERE / "tasks"
 
 
 def discover(root: Path, extra: Iterable[str] = ()) -> List[Trace]:
     """Every readable solution file, newest first."""
     paths = {p.resolve() for pattern in SEARCH for p in root.glob(pattern)}
+    paths.update(p.resolve() for p in RUNS_DIR.glob("*.json"))
     paths.update(Path(e).resolve() for e in extra)
     traces = [t for t in (Trace.load(p) for p in sorted(paths)) if t is not None]
     traces.sort(key=lambda t: t.timestamp, reverse=True)
     return traces
+
+
+def discover_tasks(root: Path) -> List[TaskChoice]:
+    """Every MBPP / SWE-bench task file found, newest first."""
+    paths = {p.resolve() for pattern in TASKS for p in root.glob(pattern)}
+    paths.update(p.resolve() for p in TASKS_DIR.glob("*.json"))
+    found = []
+    for path in sorted(paths, key=lambda p: p.stat().st_mtime, reverse=True):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if "instance_id" in data:
+            label = f"swebench · {data['instance_id']}"
+        elif "task_definition" in data:
+            label = f"mbpp · {data.get('task_id', '?')}"
+        else:
+            continue
+        try:
+            where = path.relative_to(root)
+        except ValueError:
+            where = path.relative_to(HERE.parent) if HERE.parent in path.parents else path
+        found.append(TaskChoice(f"{label}  ({where})", path=str(path)))
+    return found
 
 
 def task_file_for(trace: Trace) -> Optional[Path]:
@@ -46,8 +79,10 @@ def task_file_for(trace: Trace) -> Optional[Path]:
 class LiveRun:
     """One agent process and the solution file it keeps rewriting."""
 
-    def __init__(self, command: List[str], cwd: str, solution: Path, title: str):
+    def __init__(self, command: List[str], cwd: str, solution: Path, title: str,
+                 env: Optional[Dict[str, str]] = None):
         self.command = command
+        self.env = env or {}
         self.cwd = cwd
         self.solution = solution
         self.title = title
@@ -70,7 +105,7 @@ class LiveRun:
         try:
             self._proc = subprocess.Popen(self.command, cwd=self.cwd, stdout=subprocess.DEVNULL,
                                           stderr=subprocess.PIPE, text=True, errors="replace",
-                                          start_new_session=True)
+                                          start_new_session=True, env={**os.environ, **self.env})
         except OSError as exc:
             self.log.append(f"{theme.ICON_ERR} could not start: {exc}")
             self.exit_code, self.ended = 127, time.monotonic()
