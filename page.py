@@ -1,4 +1,4 @@
-"""The viewer: four pages (Runs, Trace, Project, Keys), one keymap each,
+"""The viewer: five pages (Runs, Trace, Project, Keys, VM), one keymap each,
 the layout and the clock (built like the Codexion and RAG viewers).
 
 Layout (≥ 120 columns; narrower terminals stack or drop zones)::
@@ -30,16 +30,18 @@ import overlays
 import project_views
 import run_views
 import theme
+import vm_views
 from canvas import Canvas, Rect
 from keymap import Binding, Keymap
 from models import KeyEntry, Limits, ProjectInfo, Provider, Trace
 from runs import LiveRun
+from vm import LlmVm
 
-TABS = ("Runs", "Trace", "Project", "Keys")
-RUNS, TRACE, PROJECT, KEYS = range(len(TABS))
+TABS = ("Runs", "Trace", "Project", "Keys", "VM")
+RUNS, TRACE, PROJECT, KEYS, VM = range(len(TABS))
 
 _COMMON = [
-    Binding(("1", "2", "3", "4"), "tab", "Pages", "Switch page: 1 Runs, 2 Trace, 3 Project, 4 Keys"),
+    Binding(("1", "2", "3", "4", "5"), "tab", "Pages", "Switch page: 1 Runs, 2 Trace, 3 Project, 4 Keys, 5 VM"),
     Binding((k.TAB,), "focus", "Focus", "Move focus between the list and the content"),
     Binding(("?",), "help", "Help", "Show every key of this page"),
     Binding((k.CTRL_K,), "palette", "Commands", "Open the command palette"),
@@ -76,6 +78,15 @@ KEYMAPS = {
         Binding(("g",), "generate", "Generate", "OpenRouter: create a key on your account (official API)"),
         Binding(("u",), "reload", "Reload", "Read the keys again from .env and the environment"),
     ] + _COMMON),
+    VM: Keymap([
+        Binding(("c",), "vm_create", "Create", "Create the VM: Debian, llama.cpp, Qwen3-0.6B, key, tunnel"),
+        Binding(("s",), "vm_power", "Start/Stop", "Start the VM (and its tunnel), or shut it down"),
+        Binding(("t",), "vm_tunnel", "Tunnel", "Open or close the SSH tunnel to the LLM"),
+        Binding(("k",), "vm_chat", "Test", "Send one short prompt with the key and show the reply"),
+        Binding(("r",), "vm_repair", "Repair", "Install llama.cpp, the model and the key again"),
+        Binding(("d",), "vm_destroy", "Delete", "Delete the VM (press twice); the Debian image is kept"),
+        Binding(("u",), "vm_probe", "Check", "Check the VM, SSH, tunnel and server now"),
+    ] + _COMMON),
 }
 
 # Palette entries run one fixed direction for two-way actions.
@@ -97,6 +108,8 @@ class Services:
     open_url: Callable[[str], bool]
     start_live: Callable[[Trace], LiveRun]
     key_page: Callable[[str], str]
+    vm: Optional["LlmVm"] = None
+    vm_chat: Optional[Callable[[str, str], Tuple[int, str, float]]] = None
 
 
 @dataclass(frozen=True)
@@ -157,7 +170,7 @@ class Viewer:
     def __init__(self, services: Services, live: Optional[LiveRun] = None, start_tab: int = RUNS) -> None:
         self.services = services
         self.tab = start_tab
-        self.focus = [0, 0, 0, 0]
+        self.focus = [0] * len(TABS)
         self.traces: List[Trace] = services.discover()
         self.limits = services.limits()
         self.live = live
@@ -177,7 +190,15 @@ class Viewer:
             "play": self._play, "follow": self._follow, "prompt": self._prompt, "page": self._page,
             "ends": self._ends, "refresh": self._refresh, "check": self._check, "add": self._add,
             "page_open": self._page_open, "generate": self._generate,
+            "vm_create": self._vm_job("create"), "vm_power": self._vm_power, "vm_tunnel": self._vm_tunnel,
+            "vm_chat": self._vm_chat, "vm_repair": self._vm_job("repair"), "vm_destroy": self._vm_destroy,
+            "vm_probe": lambda _k: self._vm_probe(force=True),
         }
+        self.vm = services.vm
+        self.vm_chat: Optional[Tuple[int, str, float]] = None
+        self._vm_probing = False
+        self._vm_probed = -1e9
+        self._vm_confirm = 0.0
         if start_tab == KEYS:
             self._load_keys()
         if start_tab == PROJECT:
@@ -233,6 +254,8 @@ class Viewer:
                 return True
             if self.live is not None and not self.live.finished:
                 self.live.stop()
+            if self.vm is not None:
+                self.vm.close_tunnel()  # the tunnel lives as long as the viewer
             return False
         if action in ("help", "palette"):
             self.overlay, self.query, self.pick = action, "", 0
@@ -476,6 +499,87 @@ class Viewer:
         elif len(key) == 1 and key.isprintable():
             self.query += key
 
+    # VM -----------------------------------------------------------------
+    def _vm_ready(self) -> bool:
+        if self.vm is None:
+            self.say("The VM is not available here")
+            return False
+        if self.vm.busy:
+            self.say(f"Busy: {self.vm.job}…")
+            return False
+        return True
+
+    def _vm_job(self, job: str) -> Callable[[str], None]:
+        def action(_key: str) -> None:
+            if not self._vm_ready():
+                return
+            assert self.vm is not None
+            missing = self.vm.missing_tools()
+            if missing:
+                self.say(f"{theme.ICON_ERR} missing: {', '.join(missing)}", theme.ERR)
+                return
+            self.vm.start_job(job)
+            self.say(f"{job.capitalize()}: see the steps on the left")
+        return action
+
+    def _vm_power(self, key: str) -> None:
+        if self.vm is not None:
+            self._vm_job("stop" if self.vm.status.running else "start")(key)
+
+    def _vm_tunnel(self, key: str) -> None:
+        if not self._vm_ready():
+            return
+        assert self.vm is not None
+        if self.vm.status.tunnel_external:
+            self.say("That tunnel belongs to another process (--vm tunnel): stop it there")
+        elif self.vm.status.tunnel:
+            self.vm.close_tunnel()
+            self.say("Tunnel closed")
+            self._vm_probe(force=True)
+        else:
+            self._vm_job("tunnel")(key)
+
+    def _vm_destroy(self, key: str) -> None:
+        now = clock.monotonic()
+        if now - self._vm_confirm > consts.STATUS_SECONDS:
+            self._vm_confirm = now
+            self.say("Press d again to delete the VM (the Debian image is kept)", theme.WARN)
+            return
+        self._vm_confirm = 0.0
+        self._vm_job("destroy")(key)
+
+    def _vm_chat(self, _key: str) -> None:
+        if self.vm is None or self.services.vm_chat is None:
+            return
+        key = self.vm.key()
+        if not key or not self.vm.status.tunnel:
+            self.say("Open the tunnel first (t)")
+            return
+        self.say("Asking the model…")
+        chat = self.services.vm_chat
+
+        def work() -> None:
+            self.vm_chat = chat(key, "Reply with one short sentence: what is 2 + 2?")
+            self.say("Reply received" if self.vm_chat[0] == 200 else f"{theme.ICON_ERR} no reply",
+                     theme.OK if self.vm_chat[0] == 200 else theme.ERR)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _vm_probe(self, force: bool = False) -> None:
+        if self.vm is None or self._vm_probing or self.vm.busy:
+            return
+        now = clock.monotonic()
+        if not force and now - self._vm_probed < consts.VM_PROBE_SECONDS:
+            return
+        self._vm_probing, self._vm_probed = True, now
+        machine = self.vm
+
+        def work() -> None:
+            try:
+                machine.probe()
+            finally:
+                self._vm_probing = False
+        threading.Thread(target=work, daemon=True).start()
+
     # Palette ------------------------------------------------------------
     def matches(self) -> List[Binding]:
         q = self.query.lower()
@@ -531,6 +635,10 @@ class Viewer:
             moving = True
         if any(e.status == theme.KEY_CHECKING for p in self.keys.providers for e in p.keys):
             moving = True
+        if self.tab == VM and self.vm is not None:
+            self._vm_probe()
+            if self.vm.busy or self._vm_probing:
+                moving = True
         if self.status[0] and now - self.status[2] > consts.STATUS_SECONDS:
             self.status = ("", theme.HINT, 0.0)
             moving = True
@@ -553,8 +661,10 @@ class Viewer:
             self._draw_trace(canvas, zones, spinner, now)
         elif self.tab == PROJECT:
             self._draw_project(canvas, Rect(0, 1, width, height - 2), spinner)
-        else:
+        elif self.tab == KEYS:
             self._draw_keys(canvas, zones, spinner)
+        else:
+            self._draw_vm(canvas, zones, spinner)
         text, style, _ = self.status
         molecules.key_hints(canvas, zones.hints, self.keymap.hints(), text, style)
         screen = Rect(0, 0, width, height)
@@ -586,6 +696,8 @@ class Viewer:
         if self.tab == KEYS:
             p = self._provider()
             return p.name if p else ""
+        if self.tab == VM and self.vm is not None:
+            return f"{self.vm.job} {theme.ICON_SEP} working" if self.vm.busy else ""
         if self.tab == RUNS and self.live is not None and not self.live.finished:
             return f"live run {theme.ICON_SEP} {self.live.title}"
         return ""
@@ -646,6 +758,19 @@ class Viewer:
                                       bool(self.services.management_key()))
         if zones.inspector.w:
             key_views.rules(canvas, zones.inspector)
+
+    def _draw_vm(self, canvas: Canvas, zones: Zones, spinner: str) -> None:
+        if self.vm is None:
+            molecules.centered(canvas, Rect(0, 1, canvas.width, canvas.height - 2),
+                               [("The VM is not available here.", theme.MUTED)])
+            return
+        if zones.nav.w:
+            vm_views.steps(canvas, zones.nav, self.vm, spinner)
+        if zones.content.w:
+            vm_views.overview(canvas, zones.content, self.vm, self.vm_chat, self._vm_probing,
+                              self.vm.missing_tools())
+        if zones.inspector.w:
+            vm_views.log(canvas, zones.inspector, self.vm)
 
     def _draw_input(self, canvas: Canvas, screen: Rect) -> None:
         p = self._provider()

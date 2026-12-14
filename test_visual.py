@@ -483,6 +483,226 @@ class ViewerTest(unittest.TestCase):
         self.assertTrue(live.finished)
 
 
+# --------------------------------------------------------------- VM
+import hashlib  # noqa: E402
+
+import vm  # noqa: E402
+
+
+class FakeTunnel:
+    stderr = None
+
+    def __init__(self) -> None:
+        self.alive = True
+
+    def poll(self):
+        return None if self.alive else 0
+
+    def terminate(self) -> None:
+        self.alive = False
+
+    def wait(self, timeout=None) -> int:
+        return 0
+
+    def kill(self) -> None:
+        self.alive = False
+
+
+class FakeHost:
+    """libvirt, ssh, downloads and the server, as the VM module sees them."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.calls: list = []
+        self.stdins: list = []
+        self.defined = False
+        self.running = False
+        self.image = b"debian image bytes"
+
+    def run(self, cmd, stdin=None, timeout=60.0):
+        cmd = list(cmd)
+        self.calls.append(cmd)
+        self.stdins.append(stdin)
+        tool = cmd[0]
+        if tool == "virsh":
+            sub = cmd[3]
+            if sub == "domstate":
+                if not self.defined:
+                    return 1, "error: failed to get domain 'agent-perry-llm'"
+                return 0, "running" if self.running else "shut off"
+            if sub == "start":
+                self.running = True
+            if sub in ("shutdown", "destroy"):
+                self.running = False
+            if sub == "undefine":
+                self.defined = False
+            return 0, ""
+        if tool == "virt-install":
+            self.defined = self.running = True
+            return 0, ""
+        if tool == "ssh-keygen":
+            key = Path(cmd[cmd.index("-f") + 1])
+            key.write_text("PRIVATE")
+            key.with_suffix(".pub").write_text("ssh-ed25519 AAAAfake agent-perry-llm-vm")
+            return 0, ""
+        if tool == "genisoimage":
+            Path(cmd[cmd.index("-output") + 1]).write_bytes(b"iso")
+            return 0, ""
+        if tool == "qemu-img":
+            Path(cmd[-2]).write_bytes(b"qcow2")
+            return 0, ""
+        if tool == "ssh":
+            return (0, "== server ready") if self.running else (255, "Connection refused")
+        return 127, "unknown"
+
+    def download(self, url, dest, progress):
+        if url.endswith("SHA512SUMS"):
+            digest = hashlib.sha512(self.image).hexdigest()
+            dest.write_text(f"{digest}  {vm.IMAGE_NAME}\n")
+        else:
+            progress("1 / 1 MB")
+            dest.write_bytes(self.image)
+
+    def http(self, url, key):
+        return (200, "{}") if key.startswith("sk-local-") else (401, "")
+
+
+def wait_job(machine: vm.LlmVm) -> None:
+    deadline = time.monotonic() + 10
+    while machine.busy and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+
+class VmTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.host = FakeHost(root)
+        self.env = keys.EnvFile(root / ".env")
+        self.saved = os.environ.pop(vm.KEY_ENV, None)
+        self.machine = vm.LlmVm(root / "llm-vm", self.env, runner=self.host.run, http=self.host.http,
+                                download=self.host.download, spawn=lambda cmd: FakeTunnel())
+        self.machine.port_open = lambda: False  # type: ignore[method-assign]  # never the real host
+        self.patch = [("VM_TUNNEL_SETTLE", 0.0), ("VM_POLL_SECONDS", 0.0)]
+        self.old = {n: getattr(vm.consts, n) for n, _ in self.patch}
+        for n, v in self.patch:
+            setattr(vm.consts, n, v)
+
+    def tearDown(self) -> None:
+        for n, v in self.old.items():
+            setattr(vm.consts, n, v)
+        os.environ.pop(vm.KEY_ENV, None)
+        if self.saved is not None:
+            os.environ[vm.KEY_ENV] = self.saved
+        self.tmp.cleanup()
+
+    def test_create_runs_every_step_and_keeps_the_key_secret(self) -> None:
+        self.assertTrue(self.machine.start_job("create"))
+        wait_job(self.machine)
+        self.assertEqual(self.machine.job_error, "")
+        self.assertTrue(all(s.state == vm.DONE for s in self.machine.steps), self.machine.steps)
+        key = self.env.values()[vm.KEY_ENV]
+        self.assertTrue(key.startswith("sk-local-"))
+        self.assertEqual((self.machine.paths.root.parent / ".env").stat().st_mode & 0o777, 0o600)
+        for cmd in self.host.calls:  # the key never appears on a command line
+            self.assertNotIn(key, " ".join(cmd))
+        self.assertIn(key + "\n", self.host.stdins)  # it goes through stdin
+        st = self.machine.status
+        self.assertEqual((st.defined, st.running, st.ssh, st.tunnel, st.model), (True,) * 5)
+
+    def test_create_again_skips_what_exists(self) -> None:
+        self.machine.start_job("create")
+        wait_job(self.machine)
+        self.machine.start_job("create")
+        wait_job(self.machine)
+        skipped = {s.name for s in self.machine.steps if s.state == vm.SKIPPED}
+        self.assertTrue({"Download Debian image", "SSH key", "API key", "Disk"} <= skipped)
+
+    def test_bad_image_checksum_stops_and_deletes(self) -> None:
+        def bad(url, dest, progress):
+            if url.endswith("SHA512SUMS"):
+                dest.write_text(f"{'0' * 128}  {vm.IMAGE_NAME}\n")
+            else:
+                dest.write_bytes(b"tampered")
+        self.machine.download = bad
+        self.machine.start_job("create")
+        wait_job(self.machine)
+        self.assertIn("checksum", self.machine.job_error)
+        self.assertFalse(self.machine.paths.base.exists())
+        self.assertFalse(any(c[0] == "virt-install" for c in self.host.calls))
+
+    def test_server_accepting_any_key_is_an_error(self) -> None:
+        self.machine.http = lambda url, key: (200, "{}")
+        self.machine.start_job("create")
+        wait_job(self.machine)
+        self.assertIn("wrong key", self.machine.job_error)
+
+    def test_stop_and_destroy_keep_the_image(self) -> None:
+        self.machine.start_job("create")
+        wait_job(self.machine)
+        self.machine.start_job("stop")
+        wait_job(self.machine)
+        self.assertFalse(self.host.running)
+        self.assertIsNone(self.machine.tunnel)
+        self.machine.start_job("destroy")
+        wait_job(self.machine)
+        self.assertFalse(self.host.defined)
+        self.assertFalse(self.machine.paths.disk.exists())
+        self.assertTrue(self.machine.paths.base.exists())
+
+    def test_tunnel_of_another_process_is_reused(self) -> None:
+        self.machine.start_job("create")
+        wait_job(self.machine)
+        self.machine.close_tunnel()
+        self.machine.port_open = lambda: True  # type: ignore[method-assign]
+        st = self.machine.probe()
+        self.assertTrue(st.tunnel and st.tunnel_external and st.model)
+        self.machine.start_job("tunnel")
+        wait_job(self.machine)
+        self.assertEqual(self.machine.steps[0].state, vm.SKIPPED)
+        self.assertIsNone(self.machine.tunnel)
+
+    def test_vm_is_private(self) -> None:
+        cmd = " ".join(vm.virt_install(self.machine.paths))
+        self.assertIn("portForward0.address=127.0.0.1", cmd)
+        self.assertIn("--graphics none", cmd)
+        tunnel = vm.tunnel_command(self.machine.paths)
+        self.assertIn(f"127.0.0.1:{vm.consts.VM_LOCAL_PORT}:127.0.0.1:{vm.consts.VM_LLM_PORT}", tunnel)
+        data = vm.user_data("ssh-ed25519 AAAA x")
+        self.assertIn("lock_passwd: true", data)
+        self.assertIn("ssh_pwauth: false", data)
+        script = vm.provision_script()
+        self.assertIn("--host 127.0.0.1", script)
+        self.assertEqual(script.count("sha256sum -c"), 2)
+        self.assertIn("--reasoning off", script)
+
+    def test_vm_page(self) -> None:
+        services = FakeServices([]).make()
+        services.vm = self.machine
+        services.vm_chat = lambda key, prompt: (200, "4.", 0.5)
+        v = page.Viewer(services, start_tab=page.VM)
+        self.assertIn("No job yet", v.draw(130, 34, 0).text())
+        v.handle("c")
+        wait_job(self.machine)
+        screen = v.draw(130, 34, 0).text()
+        self.assertIn("Install llama.cpp + model", screen)
+        self.assertNotIn(self.env.values()[vm.KEY_ENV], screen)
+        v.handle("k")
+        deadline = time.monotonic() + 5
+        while v.vm_chat is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertIn("'4.'", v.draw(130, 34, 0).text())
+        v.handle("d")
+        self.assertTrue(self.host.defined)  # one press only asks
+        v.handle("d")
+        wait_job(self.machine)
+        self.assertFalse(self.host.defined)
+        for w, h in ViewerTest.SIZES:
+            v.draw(w, h, 0)
+        self.assertFalse(v.handle("q"))
+        self.assertIsNone(self.machine.tunnel)
+
+
 class BridgeTest(unittest.TestCase):
     def test_agent_command_and_benchmark(self) -> None:
         import bridge

@@ -5,8 +5,9 @@ A full-screen terminal viewer for
 Smith" code agent. It shows the agent's Thought → Code → Observation loop
 step by step, from saved runs or from a live run as it happens. It shows how
 the project is built: architecture, budgets, the sandbox's hardening checked
-live, and the MCP tools. It also helps set up the free-tier API keys the agent
-needs. It is built like the Codexion and RAG viewers (same layers, same
+live, and the MCP tools. It also gets the agent a model, either way: it helps set up
+free-tier API keys for online providers, or it creates a small local
+Debian VM that runs Qwen3-0.6B behind an API key. It is built like the Codexion and RAG viewers (same layers, same
 look), with the Python standard library only.
 
 It is a development tool and is not part of the graded project. It lives in
@@ -28,6 +29,8 @@ make visual ARGS="--solution results/runs/x/y/solution.json"
 make visual ARGS="--page keys"                     # the key assistant
 make visual ARGS="--summary"                       # no terminal needed
 make visual ARGS="--check-keys"                    # no terminal needed
+make visual ARGS="--page vm"                       # the local LLM VM
+make visual ARGS="--vm create"                     # same, without the viewer
 ```
 
 | Option | Meaning |
@@ -38,6 +41,7 @@ make visual ARGS="--check-keys"                    # no terminal needed
 | `--page runs\|trace\|project\|keys` | page to open first |
 | `--summary` | print one line per saved run, then exit |
 | `--check-keys` | check every API key found, then exit (exit code 1 if one is rejected) |
+| `--vm create\|start\|stop\|tunnel\|status\|repair\|destroy` | manage the local LLM VM without the viewer (`tunnel` stays open until Ctrl+C) |
 
 Saved runs are found in `cache/*.json`, `cache/visual/*.json` (live runs started here), `results/runs/*/*/solution.json`
 (the benchmark script) and `evaluations/*/*/*/solution.json` (the
@@ -87,6 +91,7 @@ and a terminal of at least 60×20. Truecolor is used when
    signatures of every MCP tool, read from the two servers' schemas. `r`
    checks again.
 4. **Keys**: the key assistant, described below.
+5. **VM**: the local LLM VM, described below.
 
 Every page has its keymap: the bottom bar, `?` (help) and `Ctrl K` (command
 palette) all read it. `q` or Esc closes what is open, then quits. Quitting
@@ -120,6 +125,51 @@ per person, and the keys must be yours. The only requests it sends are the
 key checks and the OpenRouter call above, each to the provider the key
 belongs to.
 
+## The local LLM VM
+
+Instead of an online key, the agent can use your own model: Qwen3-0.6B in
+a small Debian VM with no graphics, reached through an SSH tunnel. `c`
+creates it in `llm-vm/` at the project root (git-ignored), step by step:
+
+1. downloads the Debian 13 cloud image and checks it against Debian's
+   `SHA512SUMS`;
+2. makes an SSH key for this VM only, and an API key (`LLM_VM_API_KEY` in
+   `.env`);
+3. writes a cloud-init seed (one `debian` user, SSH key login only, no
+   password, automatic security updates) and a 12 GB disk on top of the
+   image;
+4. defines and boots the VM in libvirt's user session (`qemu:///session`):
+   4 vCPUs, 6 GB, serial console, SSH forwarded on `127.0.0.1:2222` only;
+5. installs a pinned llama.cpp release and the Qwen3-0.6B Q8_0 model (both
+   checked against SHA-256 sums), and runs `llama-server` as a hardened
+   systemd service on the VM's own `127.0.0.1:8080`. It requires the API
+   key, and Qwen3's "thinking" is off so it does not use up the output
+   budget;
+6. opens the tunnel `127.0.0.1:8080 → VM 127.0.0.1:8080`, then checks that
+   the key is accepted and that a wrong key is refused.
+
+Nothing is reachable from your network. The key is sent to the VM over
+SSH on stdin and is never on a command line. Then:
+
+```sh
+make visual ARGS="--run TASK --model-name qwen3-0.6b --provider-url http://127.0.0.1:8080/v1"
+```
+
+| Key | What it does |
+|---|---|
+| `c` | create (each step is skipped when already done, so it also resumes) |
+| `s` | start the VM and its tunnel, or shut it down |
+| `t` | open or close the tunnel (it closes when the viewer quits) |
+| `k` | send one short prompt with the key and show the reply and its time |
+| `r` | install llama.cpp, the model and the key again |
+| `d` `d` | delete the VM and its disk (the Debian image is kept) |
+
+The console is `virsh -c qemu:///session console agent-perry-llm`. In
+virt-manager, add the connection "QEMU/KVM user session" once to see it.
+It needs `virsh`, `virt-install`, `qemu-img`, `genisoimage` and `passt`,
+and KVM. A 0.6B model is good for running the agent end to end without
+rate limits, not for benchmark scores.
+
 ## Files
 
 ```
@@ -128,6 +178,7 @@ bridge.py        the only module that imports Agent Perry (agent_smith)
 models.py        plain data: Trace, Step, Limits, Provider, KeyEntry, ProjectInfo
 runs.py          saved runs (discovery) and live runs (agent process, file polling)
 keys.py          the key assistant: catalog, .env, checks, OpenRouter key API
+vm.py            the local LLM VM: image, cloud-init, libvirt, provisioning, tunnel
 theme.py         colors and styles (the only file with hex values)
 consts.py        every other number, by name
 canvas.py        drawing surface: styled cells, one write per frame
@@ -137,8 +188,9 @@ molecules.py     frame, gauges, budget gauge, tabs, key hints, rows, text block
 run_views.py     Runs and Trace elements: run list, run summary, steps, step, budget
 project_views.py Project elements: architecture, budgets, sandbox, MCP tools
 key_views.py     Keys elements: providers, provider detail, rules
+vm_views.py      VM elements: job steps, state and settings, log
 overlays.py      help, command palette, input line
-page.py          the four pages, their keymaps, layout, clock
+page.py          the five pages, their keymaps, layout, clock
 test_visual.py   unittest suite: uv run python -m unittest discover -s visual
 ```
 

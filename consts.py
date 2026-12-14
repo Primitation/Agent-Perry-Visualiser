@@ -25,3 +25,18 @@ DEFAULT_LIMITS = {
     "mbpp": (10, 6_000, 1_500, 120.0),
     "swebench": (30, 300_000, 10_000, 900.0),
 }
+
+# The local LLM VM (llm-vm/): size, ports, waits.
+VM_CPUS = 4
+VM_MEMORY_MB = 6144
+VM_DISK_GB = 12
+VM_CONTEXT = 16384          # tokens; the KV cache of Qwen3-0.6B is ~115 KB per token
+VM_SSH_PORT = 2222          # host 127.0.0.1 → VM 22
+VM_LLM_PORT = 8080          # llama-server inside the VM (its 127.0.0.1)
+VM_LOCAL_PORT = 8080        # tunnel end on the host (127.0.0.1)
+VM_BOOT_TIMEOUT = 300.0
+VM_PROVISION_TIMEOUT = 1800.0
+VM_POLL_SECONDS = 3.0
+VM_TUNNEL_SETTLE = 1.5
+VM_CHAT_TIMEOUT = 120.0
+VM_PROBE_SECONDS = 10.0     # VM page: probe libvirt / ssh / server this often

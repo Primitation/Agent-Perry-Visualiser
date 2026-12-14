@@ -11,12 +11,15 @@ Usage (from the Agent Perry root, with its environment)::
     make visual ARGS="--solution path/to/solution.json"
     make visual ARGS="--summary"                       # no terminal needed
     make visual ARGS="--check-keys"                    # no terminal needed
+    make visual ARGS="--page vm"                       # the local LLM VM
+    make visual ARGS="--vm create|start|stop|tunnel|status|destroy"
 """
 
 from __future__ import annotations
 
 import argparse
 import sys
+import time
 import webbrowser
 from pathlib import Path
 from typing import List, Optional
@@ -25,11 +28,13 @@ import bridge
 import keys
 import runs
 import theme
+import vm
 from models import Provider, Trace
 from molecules import fmt_int, fmt_seconds
-from page import KEYS, PROJECT, RUNS, TRACE, Services, Viewer, run_viewer
+from page import KEYS, PROJECT, RUNS, TRACE, VM, Services, Viewer, run_viewer
 
-PAGES = {"runs": RUNS, "trace": TRACE, "project": PROJECT, "keys": KEYS}
+PAGES = {"runs": RUNS, "trace": TRACE, "project": PROJECT, "keys": KEYS, "vm": VM}
+VM_DIR = bridge.ROOT / "llm-vm"
 LIVE_DIR = bridge.ROOT / "cache" / "visual"
 
 
@@ -43,6 +48,8 @@ def parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
     p.add_argument("--page", choices=sorted(PAGES), default=None, help="page to open first")
     p.add_argument("--summary", action="store_true", help="print the runs and exit")
     p.add_argument("--check-keys", action="store_true", help="check every API key and exit")
+    p.add_argument("--vm", choices=("create", "start", "stop", "tunnel", "status", "destroy", "repair"),
+                   help="manage the local LLM VM without the viewer (tunnel: stays open until Ctrl+C)")
     return p.parse_args(argv)
 
 
@@ -83,7 +90,57 @@ def services(extra: List[str]) -> Services:
         open_url=_open_url,
         start_live=rerun,
         key_page=lambda name: keys.help_for(name).page,
+        vm=machine(),
+        vm_chat=vm.chat,
     )
+
+
+def machine() -> vm.LlmVm:
+    return vm.LlmVm(VM_DIR, keys.EnvFile(bridge.env_path()))
+
+
+def vm_command(action: str) -> int:
+    """``--vm ACTION``: the VM page's jobs, printed as they go."""
+    m = machine()
+    missing = m.missing_tools()
+    if missing and action != "status":
+        print(f"Error: missing tools: {', '.join(missing)}", file=sys.stderr)
+        return 1
+    if action != "status":
+        m.start_job(action)
+        shown = 0
+        try:
+            while m.busy:
+                lines = list(m.log)
+                for line in lines[shown:]:
+                    print(line, flush=True)
+                shown = len(lines)
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            print("interrupted: the job goes on until this process exits", file=sys.stderr)
+            m.close_tunnel()
+            return 130
+        for line in list(m.log)[shown:]:
+            print(line)
+        if m.job_error:
+            return 1
+    st = m.probe()
+    for label, ok in (("VM defined", st.defined), ("running", st.running), ("SSH", st.ssh),
+                      ("tunnel", st.tunnel), ("server answers with the key", st.model)):
+        print(f"{theme.ICON_OK if ok else '○'} {label}")
+    if action != "tunnel":
+        m.close_tunnel()  # only --vm tunnel keeps it open (until Ctrl+C)
+        if st.model:
+            print("The tunnel closes with this command: use --vm tunnel, or the VM page (t), to keep it open.")
+    if action == "tunnel" and st.tunnel:
+        print(f"Tunnel open: {vm.base_url()} (model {vm.MODEL_ALIAS}); Ctrl+C closes it.")
+        try:
+            while m.tunnel is not None and m.tunnel.poll() is None:
+                time.sleep(1)
+        except KeyboardInterrupt:
+            pass
+        m.close_tunnel()
+    return 0
 
 
 def bridge_env(name: str) -> Optional[str]:
@@ -134,6 +191,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             return print_summary(runs.discover(bridge.ROOT, args.solution))
         if args.check_keys:
             return check_all_keys()
+        if args.vm:
+            return vm_command(args.vm)
         live = start_live(args.run, args.model_name, args.provider_url) if args.run else None
     except bridge.BridgeError as exc:
         print(f"Error: {exc}", file=sys.stderr)
