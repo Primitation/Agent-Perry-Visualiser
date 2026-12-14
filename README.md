@@ -39,7 +39,7 @@ make visual ARGS="--check-keys"                    # no terminal needed
 | `--summary` | print one line per saved run, then exit |
 | `--check-keys` | check every API key found, then exit (exit code 1 if one is rejected) |
 
-Saved runs are found in `cache/*.json`, `results/runs/*/*/solution.json`
+Saved runs are found in `cache/*.json`, `cache/visual/*.json` (live runs started here), `results/runs/*/*/solution.json`
 (the benchmark script) and `evaluations/*/*/*/solution.json` (the
 moulinette). The moulinette's verdict (`validation.log`, `run.json`) is used
 when it is there. The interactive viewer needs Linux or macOS (`termios`)

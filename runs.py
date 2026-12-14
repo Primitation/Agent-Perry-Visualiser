@@ -22,7 +22,7 @@ import theme
 from models import Trace
 
 #: Where solution files are looked for, relative to the project root.
-SEARCH = ("cache/*.json", "results/runs/*/*/solution.json", "evaluations/*/*/*/solution.json")
+SEARCH = ("cache/*.json", "cache/visual/*.json", "results/runs/*/*/solution.json", "evaluations/*/*/*/solution.json")
 
 
 def discover(root: Path, extra: Iterable[str] = ()) -> List[Trace]:
