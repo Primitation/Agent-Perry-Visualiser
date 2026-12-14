@@ -1,0 +1,147 @@
+"""Agent Perry viewer: watch the agent think, code and observe, step by
+step (saved runs or live), see how the project is built, and set up the
+free-tier API keys it needs, in the terminal.
+
+Usage (from the Agent Perry root, with its environment)::
+
+    make visual                                        # saved runs
+    make visual ARGS="--run cache/mbpp_task.json"      # run the agent live
+    make visual ARGS="--run TASK --model-name M --provider-url URL"
+    make visual ARGS="--page keys"                     # the key assistant
+    make visual ARGS="--solution path/to/solution.json"
+    make visual ARGS="--summary"                       # no terminal needed
+    make visual ARGS="--check-keys"                    # no terminal needed
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import webbrowser
+from pathlib import Path
+from typing import List, Optional
+
+import bridge
+import keys
+import runs
+import theme
+from models import Provider, Trace
+from molecules import fmt_int, fmt_seconds
+from page import KEYS, PROJECT, RUNS, TRACE, Services, Viewer, run_viewer
+
+PAGES = {"runs": RUNS, "trace": TRACE, "project": PROJECT, "keys": KEYS}
+LIVE_DIR = bridge.ROOT / "cache" / "visual"
+
+
+def parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
+    p = argparse.ArgumentParser(prog="visualize.py", description="Agent Perry viewer (terminal).")
+    p.add_argument("--solution", action="append", default=[], metavar="FILE",
+                   help="also show this solution.json (repeatable)")
+    p.add_argument("--run", metavar="TASK_FILE", help="run the agent live on this task (MBPP or SWE-bench)")
+    p.add_argument("--model-name", help="model for --run (default: the project's)")
+    p.add_argument("--provider-url", help="provider for --run (default: the project's)")
+    p.add_argument("--page", choices=sorted(PAGES), default=None, help="page to open first")
+    p.add_argument("--summary", action="store_true", help="print the runs and exit")
+    p.add_argument("--check-keys", action="store_true", help="check every API key and exit")
+    return p.parse_args(argv)
+
+
+# --------------------------------------------------------------- services
+def providers() -> List[Provider]:
+    return keys.collect(bridge.provider_envs(), keys.EnvFile(bridge.env_path()))
+
+
+def start_live(task_file: str, model: Optional[str], url: Optional[str]) -> runs.LiveRun:
+    bench = bridge.benchmark_of(task_file)
+    LIVE_DIR.mkdir(parents=True, exist_ok=True)
+    out = LIVE_DIR / f"{bench}_{Path(task_file).stem}_solution.json"
+    cmd = bridge.agent_command(bench, task_file, str(out), model, url)
+    live = runs.LiveRun(cmd, str(bridge.ROOT), out, f"{bench} · {Path(task_file).stem}")
+    live.start()
+    return live
+
+
+def rerun(trace: Trace) -> runs.LiveRun:
+    task = runs.task_file_for(trace)
+    if task is None:
+        raise bridge.BridgeError("no task file next to this run (task.json); use --run TASK_FILE")
+    url = next((s.api_url for s in trace.steps if s.api_url), None)
+    return start_live(str(task), trace.model or None, url)
+
+
+def services(extra: List[str]) -> Services:
+    env = keys.EnvFile(bridge.env_path())
+    return Services(
+        discover=lambda: runs.discover(bridge.ROOT, extra),
+        limits=bridge.limits,
+        load_project=lambda info: bridge.load_project(info),
+        providers=providers,
+        check_key=keys.check,
+        add_key=env.add,
+        create_openrouter_key=keys.openrouter_create_key,
+        management_key=lambda: bridge_env(keys.OPENROUTER_MANAGEMENT_ENV),
+        open_url=_open_url,
+        start_live=rerun,
+        key_page=lambda name: keys.help_for(name).page,
+    )
+
+
+def bridge_env(name: str) -> Optional[str]:
+    import os
+    return os.environ.get(name) or keys.EnvFile(bridge.env_path()).values().get(name) or None
+
+
+def _open_url(url: str) -> bool:
+    try:
+        return webbrowser.open(url, new=2)
+    except webbrowser.Error:
+        return False
+
+
+# --------------------------------------------------------------- headless
+def print_summary(traces: List[Trace]) -> int:
+    if not traces:
+        print("No solution file found (cache/, results/runs/, evaluations/).")
+        return 0
+    limits = bridge.limits()
+    for t in traces:
+        lim = limits.get(t.benchmark)
+        budget = f"/{fmt_int(lim.input_tokens)}" if lim else ""
+        print(f"{theme.STATE_GLYPHS[t.state]} {t.benchmark:8s} {t.task_id:28s} {t.model or '-':34s} "
+              f"{t.iterations:2d} steps  {fmt_int(t.total_input_tokens)}{budget} in  "
+              f"{fmt_int(t.total_output_tokens)} out  {fmt_seconds(t.total_time_seconds)}")
+    return 0
+
+
+def check_all_keys() -> int:
+    bad = 0
+    for p in providers():
+        if not p.keys:
+            print(f"○ {p.name:11s} no key  ({keys.help_for(p.name).page})")
+            continue
+        for e in p.keys:
+            keys.check(p, e)
+            bad += e.status == theme.KEY_BAD
+            print(f"{theme.KEY_GLYPHS[e.status]} {p.name:11s} {e.env_name:22s} {keys.mask(e.value)}  {e.detail}")
+    return 1 if bad else 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = parse_args(argv)
+    try:
+        bridge.load_env()
+        if args.summary:
+            return print_summary(runs.discover(bridge.ROOT, args.solution))
+        if args.check_keys:
+            return check_all_keys()
+        live = start_live(args.run, args.model_name, args.provider_url) if args.run else None
+    except bridge.BridgeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    start = PAGES[args.page] if args.page else (TRACE if live else RUNS)
+    viewer = Viewer(services(args.solution), live=live, start_tab=start)
+    return run_viewer(viewer)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,147 @@
+# visual: the Agent Perry viewer
+
+A full-screen terminal viewer for
+[Agent-Perry](https://github.com/Primitation/Agent-Perry), a 42 "Agent
+Smith" code agent. It shows the agent's Thought → Code → Observation loop
+step by step, from saved runs or from a live run as it happens. It shows how
+the project is built: architecture, budgets, the sandbox's hardening checked
+live, and the MCP tools. It also helps set up the free-tier API keys the agent
+needs. It is built like the Codexion and RAG viewers (same layers, same
+look), with the Python standard library only.
+
+It is a development tool and is not part of the graded project. It lives in
+its own repository, and the project's Makefile clones it into `visual/` the
+first time `make visual` runs. It imports the project (`agent_smith`)
+through one module, `bridge.py`, so it always shows what the project really
+does. Its live runs are the real agents, started with the moulinette's
+command line.
+
+## Usage
+
+From the Agent Perry root, after `make install`:
+
+```sh
+make visual                                        # saved runs
+make visual ARGS="--run cache/mbpp_task.json"      # run the agent live
+make visual ARGS="--run TASK --model-name M --provider-url URL"
+make visual ARGS="--solution results/runs/x/y/solution.json"
+make visual ARGS="--page keys"                     # the key assistant
+make visual ARGS="--summary"                       # no terminal needed
+make visual ARGS="--check-keys"                    # no terminal needed
+```
+
+| Option | Meaning |
+|---|---|
+| `--run TASK_FILE` | start the agent on an MBPP or SWE-bench task and follow it live (the benchmark is read from the task) |
+| `--model-name`, `--provider-url` | as in the agents' CLI (default: `config/models.json`, `.env`) |
+| `--solution FILE` | also show this `solution.json` (repeatable) |
+| `--page runs\|trace\|project\|keys` | page to open first |
+| `--summary` | print one line per saved run, then exit |
+| `--check-keys` | check every API key found, then exit (exit code 1 if one is rejected) |
+
+Saved runs are found in `cache/*.json`, `results/runs/*/*/solution.json`
+(the benchmark script) and `evaluations/*/*/*/solution.json` (the
+moulinette). The moulinette's verdict (`validation.log`, `run.json`) is used
+when it is there. The interactive viewer needs Linux or macOS (`termios`)
+and a terminal of at least 60×20. Truecolor is used when
+`COLORTERM=truecolor`, otherwise 256 colors (`QUAG_FORCE_256=1` forces it).
+
+## Pages
+
+```
+ ◆ Agent Perry · sympy__sympy-14711                                                1 Runs  2 Trace  3 Project  4 Keys
+╭─ Steps ─────────────────────╮╭─ Step 2 ────────────────────────────────────────────────────────────────────────────╮
+│ ● 1  search_function_… 1.4k ││   Thought                                                                           │
+│▌● 2  edit_file, run_t… 1.7k ││   handle 0.                                                                         │
+│ ✓ 3  final_answer, ge… 2.3k ││                                                                                     │
+│                             ││   Code                                                                              │
+│                             ││ 1 print(edit_file("/testbed/sympy/physics/vector/vector.py", "        other = _che… │
+│                             ││ 2 out = run_tests()                                                                 │
+│                             ││ 3 print(out[:1500])                                                                 │
+╰─────────────────── 3 steps ─╯╰─────────────────────────────────────────────────────────────────────────────────────╯
+ ← → Step · ↑ ↓ Move · Space Play · f Follow · p Prompt · s Stop · 1 2 3 4 Pages · Tab Focus · ? Help
+```
+
+1. **Runs**: every run, newest first, with its state: `✓` solved, `!` not
+   solved, `✗` failed, and a spinner for the live one. The selected run shows
+   its model and provider, its verdict, the four budgets as gauges (the
+   moulinette's limits from `config/agent_*.json`; yellow with `!` from 80 %,
+   red with `✗` over), its requests and retries, any error, and the answer
+   or the patch (`+`/`-` lines in green/red). Enter opens it in Trace. `r`
+   runs the agent again on the same task, live, when the task file sits next
+   to the solution. `s` stops a live run with SIGTERM, as the moulinette's
+   timeout does, so the agent saves its solution and removes its container.
+2. **Trace**: the steps, each with the tools it called and its input
+   tokens. A step shows the model's **Thought**, the **Code** the sandbox
+   ran (numbered), and the **Observation**. Errors, sandbox notes ("how your
+   reply was interpreted", truncation, timeouts), the final answer and the
+   `[budget]` line each have their own color. ← → step, Space plays, Home /
+   End jump, `p` shows the system prompt. The side panel gives the budgets as
+   they stood after that step, the step's tokens, request time and retries,
+   input tokens per step, and, for a live run, the agent's log. A live run
+   follows the newest step (`f` turns this off) and shows the call in flight
+   as "thinking…".
+3. **Project**: the architecture (which part calls which), the budgets per
+   benchmark, the sandbox's hardening layers as a real sandbox worker
+   reports them (network namespace, Landlock, rlimits, …), and the
+   signatures of every MCP tool, read from the two servers' schemas. `r`
+   checks again.
+4. **Keys**: the key assistant, described below.
+
+Every page has its keymap: the bottom bar, `?` (help) and `Ctrl K` (command
+palette) all read it. `q` or Esc closes what is open, then quits. Quitting
+during a live run stops the agent cleanly.
+
+## The key assistant
+
+The agent works with free-tier models, and more keys mean fewer pauses on
+rate limits (the agent rotates every key it finds: `NAME`, `NAME_2`, …,
+and comma-separated values). The Keys page lists every provider of
+`config/models.json` with the keys found in `.env` and the environment.
+Keys are always masked to their last 4 characters.
+
+| Key | What it does |
+|---|---|
+| `o` | opens the provider's own key page in your browser (OpenRouter, Groq, Google AI Studio, Mistral, Cerebras, Together, NVIDIA, GitHub Models, Cohere) |
+| `a` | paste the key you copied; it is appended to `.env` under the first free name (`GROQ_API_KEY`, then `GROQ_API_KEY_2`, …), mode 600 |
+| `c` | checks the keys with the provider: the model list (`GET /models`), or OpenRouter's key info, which includes today's free-request count |
+| `g` | OpenRouter only: creates a new key on **your** account through OpenRouter's official key API, then saves it |
+
+`g` needs an OpenRouter *management* key
+([openrouter.ai/settings/management-keys](https://openrouter.ai/settings/management-keys)),
+read from `OPENROUTER_MANAGEMENT_KEY` or typed once (it is used for that one
+call and never written anywhere). Keys made this way share your account's
+free-model limits. OpenRouter limits by account, so this gives separate keys
+(for example one per machine), not more quota.
+
+What it does not do: it never creates accounts, fills in sign-up forms,
+or works around a provider's limits. Each provider's terms allow one account
+per person, and the keys must be yours. The only requests it sends are the
+key checks and the OpenRouter call above, each to the provider the key
+belongs to.
+
+## Files
+
+```
+visualize.py     entry point: arguments, live run, --summary, --check-keys
+bridge.py        the only module that imports Agent Perry (agent_smith)
+models.py        plain data: Trace, Step, Limits, Provider, KeyEntry, ProjectInfo
+runs.py          saved runs (discovery) and live runs (agent process, file polling)
+keys.py          the key assistant: catalog, .env, checks, OpenRouter key API
+theme.py         colors and styles (the only file with hex values)
+consts.py        every other number, by name
+canvas.py        drawing surface: styled cells, one write per frame
+term.py          raw terminal: alternate screen, keys (termios)
+keymap.py        bindings shared by hints, help and palette
+molecules.py     frame, gauges, budget gauge, tabs, key hints, rows, text block
+run_views.py     Runs and Trace elements: run list, run summary, steps, step, budget
+project_views.py Project elements: architecture, budgets, sandbox, MCP tools
+key_views.py     Keys elements: providers, provider detail, rules
+overlays.py      help, command palette, input line
+page.py          the four pages, their keymaps, layout, clock
+test_visual.py   unittest suite: uv run python -m unittest discover -s visual
+```
+
+`Viewer` never touches the terminal, so everything except `term.py` is
+tested without one. In the tests, providers are a local HTTP server, the
+agent is a small script, and `.env` is a temporary file.
