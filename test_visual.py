@@ -532,6 +532,7 @@ class FakeHost:
         self.defined = False
         self.running = False
         self.image = b"debian image bytes"
+        self.kib = self.cpus = self.disk_gb = 0
 
     def run(self, cmd, stdin=None, timeout=60.0):
         cmd = list(cmd)
@@ -550,9 +551,17 @@ class FakeHost:
                 self.running = False
             if sub == "undefine":
                 self.defined = False
+            if sub == "dominfo":
+                return 0, f"Name: x\nCPU(s):         {self.cpus}\nMax memory:     {self.kib} KiB\n"
+            if sub in ("setmaxmem", "setmem"):
+                self.kib = int(cmd[5].rstrip("K"))
+            if sub == "setvcpus":
+                self.cpus = int(cmd[5])
             return 0, ""
         if tool == "virt-install":
             self.defined = self.running = True
+            self.kib = int(cmd[cmd.index("--memory") + 1]) * 1024
+            self.cpus = int(cmd[cmd.index("--vcpus") + 1])
             return 0, ""
         if tool == "ssh-keygen":
             key = Path(cmd[cmd.index("-f") + 1])
@@ -562,8 +571,14 @@ class FakeHost:
         if tool == "genisoimage":
             Path(cmd[cmd.index("-output") + 1]).write_bytes(b"iso")
             return 0, ""
+        if tool == "qemu-img" and cmd[1] == "info":
+            return 0, json.dumps({"virtual-size": self.disk_gb * 1024 ** 3})
+        if tool == "qemu-img" and cmd[1] == "resize":
+            self.disk_gb = int(cmd[-1].rstrip("G"))
+            return 0, ""
         if tool == "qemu-img":
             Path(cmd[-2]).write_bytes(b"qcow2")
+            self.disk_gb = int(cmd[-1].rstrip("G"))
             return 0, ""
         if tool == "ssh":
             return (0, "== server ready") if self.running else (255, "Connection refused")
@@ -581,6 +596,12 @@ class FakeHost:
         return (200, "{}") if key.startswith("sk-local-") else (401, "")
 
 
+import vm_plan  # noqa: E402
+
+GiB = 1024 ** 3
+PC16 = vm_plan.Host(cpus=8, ram=16 * GiB, ram_available=10 * GiB, disk_free=200 * GiB, kvm=True)
+
+
 def wait_job(machine: vm.LlmVm) -> None:
     deadline = time.monotonic() + 10
     while machine.busy and time.monotonic() < deadline:
@@ -595,8 +616,10 @@ class VmBase(unittest.TestCase):
         root = Path(self.tmp.name)
         self.host = FakeHost(root)
         self.project_env = root / ".env"  # must never be touched by the VM
+        self.pc = PC16
         self.machine = vm.LlmVm(root / "llm-vm", runner=self.host.run, http=self.host.http,
-                                download=self.host.download, spawn=lambda cmd: FakeTunnel())
+                                download=self.host.download, spawn=lambda cmd: FakeTunnel(),
+                                host=lambda: self.pc)
         self.machine.port_open = lambda: False  # type: ignore[method-assign]  # never the real host
         self.patch = [("VM_TUNNEL_SETTLE", 0.0), ("VM_POLL_SECONDS", 0.0)]
         self.old = {n: getattr(vm.consts, n) for n, _ in self.patch}
@@ -679,7 +702,8 @@ class VmTest(VmBase):
         self.assertIsNone(self.machine.tunnel)
 
     def test_vm_is_private(self) -> None:
-        cmd = " ".join(vm.virt_install(self.machine.paths))
+        plan = self.machine.plan_for("qwen3-0.6b")
+        cmd = " ".join(vm.virt_install(self.machine.paths, plan))
         self.assertIn("portForward0.address=127.0.0.1", cmd)
         self.assertIn("--graphics none", cmd)
         tunnel = vm.tunnel_command(self.machine.paths)
@@ -687,7 +711,7 @@ class VmTest(VmBase):
         data = vm.user_data("ssh-ed25519 AAAA x")
         self.assertIn("lock_passwd: true", data)
         self.assertIn("ssh_pwauth: false", data)
-        script = vm.provision_script()
+        script = vm.provision_script(plan)
         self.assertIn("--host 127.0.0.1", script)
         self.assertEqual(script.count("sha256sum -c"), 2)
         self.assertIn("--reasoning off", script)
@@ -813,6 +837,127 @@ class LauncherTest(VmBase):
         import visualize
         with self.assertRaises(bridge.BridgeError):
             visualize.Launcher(self.machine)._vm_env()
+
+
+class VmPlanTest(unittest.TestCase):
+    def table(self, host: vm_plan.Host) -> dict:
+        return {p.model.alias: p for p in vm_plan.plans(host, have_image=True)}
+
+    def test_a_16_gb_pc_runs_everything(self) -> None:
+        t = self.table(PC16)
+        self.assertTrue(all(p.ok for p in t.values()))
+        self.assertEqual(PC16.vm_cpus, 6)                           # a quarter of the cores stays with the PC
+        self.assertEqual(t["qwen3-8b"].context, 16384)
+        self.assertLessEqual(t["qwen3-8b"].memory_mb * 1024 ** 2, PC16.vm_ram_budget)
+        self.assertEqual(vm_plan.recommended(PC16, True).model.alias, "qwen3-1.7b")
+
+    def test_an_8_gb_laptop_greys_out_the_8b(self) -> None:
+        t = self.table(vm_plan.Host(4, 8 * GiB, 5 * GiB, 100 * GiB, True))
+        self.assertFalse(t["qwen3-8b"].ok)
+        self.assertRegex(t["qwen3-8b"].reason, "RAM|too slow")
+        self.assertTrue(t["qwen3-0.6b"].ok and t["qwen3-4b"].ok)
+        self.assertTrue(t["qwen3-4b"].warning)                     # fits, but slow on 3 vCPUs
+        t = self.table(vm_plan.Host(16, 7 * GiB, 5 * GiB, 100 * GiB, True))   # fast CPU, little RAM
+        self.assertFalse(t["qwen3-8b"].ok)
+        self.assertIn("RAM", t["qwen3-8b"].reason)
+
+    def test_a_4_gb_pc_uses_a_smaller_context(self) -> None:
+        t = self.table(vm_plan.Host(2, 5 * GiB, 3 * GiB, 100 * GiB, True))
+        self.assertEqual([a for a, p in t.items() if p.ok], ["qwen3-0.6b"])
+        self.assertLess(t["qwen3-0.6b"].context, 16384)
+        self.assertEqual(t["qwen3-0.6b"].cpus, 1)
+        t = self.table(vm_plan.Host(2, 4 * GiB, 3 * GiB, 100 * GiB, True))   # 2 GB for a VM: nothing fits
+        self.assertTrue(all(not p.ok and "RAM" in p.reason for p in t.values()))
+
+    def test_no_kvm_or_no_disk(self) -> None:
+        t = self.table(vm_plan.Host(8, 32 * GiB, 20 * GiB, 100 * GiB, False, "no /dev/kvm"))
+        self.assertTrue(all(not p.ok and "KVM" in p.reason for p in t.values()))
+        t = self.table(vm_plan.Host(8, 32 * GiB, 20 * GiB, 5 * GiB, True))
+        self.assertFalse(t["qwen3-8b"].ok)
+        self.assertIn("disk", t["qwen3-8b"].reason)
+        self.assertIsNone(vm_plan.recommended(vm_plan.Host(8, 32 * GiB, 1, 1, False)))
+
+    def test_speed_descriptions(self) -> None:
+        t = self.table(PC16)
+        self.assertRegex(t["qwen3-0.6b"].speed, r"^~\d+ tok/s · very fast$")
+        self.assertIn("slow", t["qwen3-8b"].speed)
+        self.assertIn("120 s", t["qwen3-8b"].warning)
+
+
+class VmModelTest(VmBase):
+    def test_create_uses_the_plan_for_this_pc(self) -> None:
+        self.machine.choose("qwen3-4b")
+        self.machine.start_job("create")
+        wait_job(self.machine)
+        self.assertEqual(self.machine.job_error, "")
+        plan = self.machine.plan_for("qwen3-4b")
+        install = next(c for c in self.host.calls if c[0] == "virt-install")
+        self.assertEqual(install[install.index("--memory") + 1], str(plan.memory_mb))
+        self.assertEqual(install[install.index("--vcpus") + 1], str(plan.cpus))
+        script = next(i for c, i in zip(self.host.calls, self.host.stdins) if c[-1] == "sudo bash -s")
+        self.assertIn("Qwen3-4B-Q4_K_M.gguf --alias qwen3-4b", script)
+        self.assertEqual(self.machine.installed()["alias"], "qwen3-4b")
+        self.assertEqual(self.machine.model_alias(), "qwen3-4b")
+
+    def test_an_incompatible_model_is_refused(self) -> None:
+        self.pc = vm_plan.Host(4, 8 * GiB, 5 * GiB, 100 * GiB, True)
+        with self.assertRaises(ValueError):
+            self.machine.choose("qwen3-8b")
+
+    def test_switch_resizes_and_installs_the_new_model(self) -> None:
+        self.machine.choose("qwen3-0.6b")
+        self.machine.start_job("create")
+        wait_job(self.machine)
+        small_kib = self.host.kib
+        self.machine.choose("qwen3-8b")
+        self.assertTrue(self.machine.needs_switch)
+        self.machine.start_job("model")
+        wait_job(self.machine)
+        self.assertEqual(self.machine.job_error, "")
+        plan = self.machine.plan_for("qwen3-8b")
+        self.assertGreater(self.host.kib, small_kib)
+        self.assertEqual(self.host.kib, plan.memory_mb * 1024)
+        self.assertEqual(self.host.cpus, plan.cpus)
+        self.assertGreaterEqual(self.host.disk_gb, plan.disk_gb)
+        self.assertEqual(self.machine.installed()["alias"], "qwen3-8b")
+        self.assertFalse(self.machine.needs_switch)
+        sub = [c[3] for c in self.host.calls if c[0] == "virsh" and c[3].startswith("set")]
+        self.assertEqual(sub[:2], ["setmaxmem", "setmem"])          # growing: the maximum first
+
+    def test_model_picker_on_the_page(self) -> None:
+        self.pc = vm_plan.Host(4, 8 * GiB, 5 * GiB, 100 * GiB, True)
+        services = FakeServices([]).make()
+        services.vm = self.machine
+        v = page.Viewer(services, start_tab=page.VM)
+        v.handle("m")
+        self.assertEqual(v.overlay, "vm_model")
+        screen = v.draw(150, 34, 0).text()
+        self.assertIn("tok/s", screen)
+        self.assertIn("this PC can give", screen)                  # the 8B greyed out, with the reason
+        self.assertIn("(recommended)", screen)
+        v.pick = 3
+        v.handle(k.ENTER)                                          # refused: stays open
+        self.assertEqual(v.overlay, "vm_model")
+        v.pick = 2
+        v.handle(k.ENTER)
+        self.assertIsNone(v.overlay)
+        self.assertEqual(self.machine.wanted(), "qwen3-4b")
+        self.assertIn("c creates", v.status[0])
+        self.assertIn("Qwen3 4B", v.draw(150, 34, 0).text())
+
+
+class VmResizeTest(VmBase):
+    def test_a_vm_too_small_for_its_model_is_resized(self) -> None:
+        self.machine.choose("qwen3-1.7b")
+        self.machine.start_job("create")
+        wait_job(self.machine)
+        self.assertFalse(self.machine.needs_switch)
+        self.machine._save_state(installed={**self.machine.installed(), "memory_mb": 4352})  # an older plan
+        self.assertTrue(self.machine.needs_switch)
+        self.machine.start_job("model")
+        wait_job(self.machine)
+        self.assertEqual(self.host.kib, self.machine.plan_for("qwen3-1.7b").memory_mb * 1024)
+        self.assertFalse(self.machine.needs_switch)
 
 
 class BridgeTest(unittest.TestCase):

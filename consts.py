@@ -27,10 +27,20 @@ DEFAULT_LIMITS = {
 }
 
 # The local LLM VM (llm-vm/): size, ports, waits.
-VM_CPUS = 4
-VM_MEMORY_MB = 6144
-VM_DISK_GB = 12
-VM_CONTEXT = 16384          # tokens; the KV cache of Qwen3-0.6B is ~115 KB per token
+VM_DISK_GB = 12             # smallest VM disk; bigger models get model size + spare
+VM_DISK_SPARE_GB = 6        # Debian, llama.cpp and room to work
+VM_CONTEXTS = (16384, 8192, 4096)  # tokens: the largest that fits is used
+SHORT_CONTEXT = 8192        # below this: enough for MBPP, not for SWE-bench
+VM_OS_MB = 1024             # Debian, the guest kernel's reserve and page-cache headroom
+VM_COMPUTE_MB = 384         # llama-server compute buffers (grows with the context)
+VM_MAX_CPUS = 8
+HOST_RESERVE_MB = 2048      # the PC always keeps at least this much RAM…
+HOST_RESERVE_SHARE = 0.25   # …or this share of it, whichever is larger
+IMAGE_BYTES = 400 * 1024 ** 2   # the Debian cloud image, downloaded once
+SPEED_GB_PER_S_PER_CPU = 3.2    # speed estimate (0.6B Q8 on 4 vCPUs ≈ 20 tok/s)
+SPEED_GB_PER_S_MAX = 24.0       # memory bandwidth cap of a typical PC
+SLOW_TOKENS_PER_S = 8.0         # below this, MBPP's 120 s budget gets tight
+MIN_TOKENS_PER_S = 3.0          # below this a model is not usable here: greyed out
 VM_SSH_PORT = 2222          # host 127.0.0.1 → VM 22
 VM_LLM_PORT = 8080          # llama-server inside the VM (its 127.0.0.1)
 VM_LOCAL_PORT = 8080        # tunnel end on the host (127.0.0.1)

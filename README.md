@@ -39,7 +39,8 @@ creates a local model. The options below are only shortcuts for scripts
 | `--page runs\|trace\|project\|keys\|vm` | page to open first |
 | `--summary` | print one line per saved run, then exit |
 | `--check-keys` | check every API key found, then exit (exit code 1 if one is rejected) |
-| `--vm create\|start\|stop\|tunnel\|status\|repair\|destroy` | manage the local LLM VM without the viewer (`tunnel` stays open until Ctrl+C) |
+| `--vm create\|start\|stop\|tunnel\|status\|repair\|model\|destroy` | manage the local LLM VM without the viewer (`status` lists the models for this PC; `tunnel` stays open until Ctrl+C) |
+| `--vm-model ALIAS` | with `--vm create` or `--vm model`: the model (`qwen3-0.6b`, `qwen3-1.7b`, `qwen3-4b`, `qwen3-8b`) |
 
 The viewer keeps what it makes in its own folder (git-ignored here):
 `runs/` (live runs), `tasks/` (tasks it fetched) and `llm-vm/` (the VM).
@@ -135,37 +136,65 @@ belongs to.
 
 ## The local LLM VM
 
-Instead of an online key, the agent can use your own model: Qwen3-0.6B in
-a small Debian VM with no graphics, reached through an SSH tunnel. `c`
-creates it in the viewer's own `llm-vm/` folder, step by step. The
-project knows nothing about it, not even its key:
+Instead of an online key, the agent can use your own model: a Qwen3 model
+in a small Debian VM with no graphics, sized for this PC and reached
+through an SSH tunnel. It lives in the viewer's own `llm-vm/` folder; the
+project knows nothing about it, not even its key.
+
+### Models, sized for this PC
+
+The viewer reads the PC (CPU cores, RAM, free disk, KVM) and works out, for
+each model, the VM it needs: memory = model file + context cache (16k
+tokens, or 8k / 4k when that does not fit) + about 0.75 GB for Debian and
+the server. The VM never takes more than the PC's RAM minus max(2 GB,
+25 %), and gets about three quarters of the cores (at most 8). `m` lists
+the models with an estimated speed and what each is for:
+
+| Model | File | For |
+|---|---|---|
+| Qwen3 0.6B (Q8_0) | 0.64 GB | tiny: runs anywhere, tests the pipeline; solves only easy tasks |
+| Qwen3 1.7B (Q8_0) | 1.8 GB | small: better code, still quick (recommended when it fits) |
+| Qwen3 4B (Q4_K_M) | 2.5 GB | medium: good at simple tasks, slower |
+| Qwen3 8B (Q4_K_M) | 5.0 GB | large: the best of these, needs a strong PC |
+
+A model is greyed out, with the reason, when it does not fit in RAM or on
+disk, when KVM is missing, or when it would be too slow to be usable
+(under ~3 tokens/s). One that runs but may not finish MBPP's 120 s budget,
+or only gets a 4k context (MBPP only), is marked. Speeds are estimates;
+`k` measures the installed model. Choosing another model when the VM
+exists switches it: shut down, resize (memory, vCPUs, disk), boot, install
+the new model (the old file is deleted), test.
+
+### Creating it
+
+`c` creates it, step by step:
 
 1. downloads the Debian 13 cloud image and checks it against Debian's
    `SHA512SUMS`;
 2. makes an SSH key for this VM only, and an API key (`llm-vm/api-key`,
    mode 600);
 3. writes a cloud-init seed (one `debian` user, SSH key login only, no
-   password, automatic security updates) and a 12 GB disk on top of the
-   image;
-4. defines and boots the VM in libvirt's user session (`qemu:///session`):
-   4 vCPUs, 6 GB, serial console, SSH forwarded on `127.0.0.1:2222` only;
-5. installs a pinned llama.cpp release and the Qwen3-0.6B Q8_0 model (both
-   checked against SHA-256 sums), and runs `llama-server` as a hardened
-   systemd service on the VM's own `127.0.0.1:8080`. It requires the API
-   key, and Qwen3's "thinking" is off so it does not use up the output
-   budget;
+   password, automatic security updates) and a disk on top of the image;
+4. defines and boots the VM in libvirt's user session (`qemu:///session`)
+   with the planned memory and vCPUs, a serial console, and SSH forwarded
+   on `127.0.0.1:2222` only;
+5. installs a pinned llama.cpp release and the chosen model (both checked
+   against SHA-256 sums), and runs `llama-server` as a hardened systemd
+   service on the VM's own `127.0.0.1:8080`. It requires the API key, and
+   Qwen3's "thinking" is off so it does not use up the output budget;
 6. opens the tunnel `127.0.0.1:8080 → VM 127.0.0.1:8080`, then checks that
    the key is accepted and that a wrong key is refused.
 
 Nothing is reachable from your network. The key is sent to the VM over
-SSH on stdin and is never on a command line. To use it, pick
-"qwen3-0.6b (local VM)" in a new run (`n` on Runs): the viewer boots the
-VM and opens the tunnel if needed, and gives the key to that run only, as
+SSH on stdin and is never on a command line. To use it, pick the
+"(local VM)" model in a new run (`n` on Runs): the viewer boots the VM and
+opens the tunnel if needed, and gives the key to that run only, as
 `LLM_API_KEY` in its environment (the agent's key for a custom provider
 URL).
 
 | Key | What it does |
 |---|---|
+| `m` | choose the model (speed and fit for this PC; switches an existing VM) |
 | `c` | create (each step is skipped when already done, so it also resumes) |
 | `s` | start the VM and its tunnel, or shut it down |
 | `t` | open or close the tunnel (it closes when the viewer quits) |
@@ -176,8 +205,8 @@ URL).
 The console is `virsh -c qemu:///session console agent-perry-llm`. In
 virt-manager, add the connection "QEMU/KVM user session" once to see it.
 It needs `virsh`, `virt-install`, `qemu-img`, `genisoimage` and `passt`,
-and KVM. A 0.6B model is good for running the agent end to end without
-rate limits, not for benchmark scores.
+and KVM. These small models are good for running the agent end to end
+without rate limits, not for benchmark scores.
 
 ## Files
 
@@ -187,7 +216,8 @@ bridge.py        the only module that imports Agent Perry (agent_smith)
 models.py        plain data: Trace, Step, Limits, Provider, KeyEntry, ProjectInfo
 runs.py          saved runs (discovery) and live runs (agent process, file polling)
 keys.py          the key assistant: catalog, .env, checks, OpenRouter key API
-vm.py            the local LLM VM: image, cloud-init, libvirt, provisioning, tunnel
+vm.py            the local LLM VM: image, cloud-init, libvirt, provisioning, model switch, tunnel
+vm_plan.py       this PC, the model catalog, the VM each model needs (sizes, speed, fit)
 theme.py         colors and styles (the only file with hex values)
 consts.py        every other number, by name
 canvas.py        drawing surface: styled cells, one write per frame
@@ -197,7 +227,7 @@ molecules.py     frame, gauges, budget gauge, tabs, key hints, rows, text block
 run_views.py     Runs and Trace elements: run list, run summary, steps, step, budget
 project_views.py Project elements: architecture, budgets, sandbox, MCP tools
 key_views.py     Keys elements: providers, provider detail, rules
-vm_views.py      VM elements: job steps, state and settings, log
+vm_views.py      VM elements: job steps, state, PC and model, model picker, log
 overlays.py      help, command palette, input line
 page.py          the five pages, their keymaps, layout, clock
 test_visual.py   unittest suite: uv run python -m unittest discover -s visual

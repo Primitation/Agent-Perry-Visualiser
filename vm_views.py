@@ -6,8 +6,10 @@ from __future__ import annotations
 from typing import List, Optional, Tuple
 
 import molecules
+import overlays
 import theme
 import vm
+import vm_plan
 from canvas import Canvas, Rect
 from molecules import Line, truncate
 
@@ -17,7 +19,7 @@ STEP_GLYPHS = {vm.TODO: ("○", theme.MUTED), vm.DONE: (theme.ICON_OK, theme.OK)
 
 def steps(canvas: Canvas, rect: Rect, machine: vm.LlmVm, spinner: str) -> None:
     title = {"create": "Create", "start": "Start", "stop": "Stop", "destroy": "Delete", "repair": "Repair",
-             "tunnel": "Tunnel"}.get(machine.job, "Steps")
+             "tunnel": "Tunnel", "model": "Switch model"}.get(machine.job, "Steps")
     inner = molecules.frame(canvas, rect, title, True, note="failed" if machine.job_error else "")
     if inner.h <= 0:
         return
@@ -51,9 +53,9 @@ def overview(canvas: Canvas, rect: Rect, machine: vm.LlmVm, chat: Optional[Tuple
     if inner.h <= 0:
         return
     w, y = inner.w, inner.y
-    for ln in molecules.wrap("Qwen3-0.6B in a small Debian VM (no graphics), reached through an SSH tunnel "
-                             "and protected by an API key. Optional: an online provider's key works too "
-                             "(4 Keys).", w):
+    for ln in molecules.wrap("A Qwen3 model in a small Debian VM (no graphics), sized for this PC, reached "
+                             "through an SSH tunnel and protected by an API key. Optional: an online "
+                             "provider's key works too (4 Keys).", w):
         canvas.put(inner.x, y, ln, theme.MUTED)
         y += 1
     y += 1
@@ -86,9 +88,9 @@ def overview(canvas: Canvas, rect: Rect, machine: vm.LlmVm, chat: Optional[Tuple
     y += 1
     if y >= inner.y + inner.h:
         return
-    molecules.heading(canvas, inner.x, y, "Settings", w)
+    molecules.heading(canvas, inner.x, y, "Model and size", w)
     y += 1
-    for label, value in vm.Settings().rows.items():
+    for label, value in settings_rows(machine):
         if y >= inner.y + inner.h:
             return
         molecules.labeled_value(canvas, inner.x, y, w, label, truncate(value, w - len(label) - 2), theme.BASE)
@@ -96,7 +98,7 @@ def overview(canvas: Canvas, rect: Rect, machine: vm.LlmVm, chat: Optional[Tuple
     y += 1
     usage = [
         ("Use it", theme.HEADING),
-        (f"--model-name {vm.MODEL_ALIAS}", theme.ACCENT),
+        (f"--model-name {machine.model_alias()}", theme.ACCENT),
         (f"--provider-url {vm.base_url()}", theme.ACCENT),
         ("key: llm-vm/api-key (n on Runs passes it to the agent)", theme.MUTED),
         (f"console: virsh -c {vm.CONNECT} console {vm.NAME}", theme.MUTED),
@@ -119,3 +121,67 @@ def log(canvas: Canvas, rect: Rect, machine: vm.LlmVm, scroll_end: bool = True) 
     if not lines:
         lines = [("", "Nothing yet.", theme.FAINT, theme.CODE_GUTTER)]
     molecules.text_block(canvas, inner, lines, len(lines) if scroll_end else 0)
+
+
+def gb(value: int) -> str:
+    return f"{value / vm_plan.GB:.1f} GB"
+
+
+def settings_rows(machine: vm.LlmVm) -> List[Tuple[str, str]]:
+    """This PC, the model (installed or chosen) and the VM's size."""
+    h = machine.host
+    kvm = "KVM ✓" if h.kvm else "KVM ✗"
+    rows = [("this PC", f"{h.cpus} cores · {gb(h.ram)} RAM ({gb(h.ram_available)} free) · "
+                        f"{h.disk_free / vm_plan.GB:.0f} GB disk free · {kvm}")]
+    inst = machine.installed()
+    if inst:
+        plan = machine.plan_for(inst["alias"])
+        rows += [("model", f"{plan.model.label} · {plan.speed} (estimate)"),
+                 ("VM size", f"{inst['cpus']} vCPUs · {inst['memory_mb'] / 1024:.1f} GB · "
+                             f"{int(inst['context']):,} tokens context")]
+        if machine.needs_switch:
+            plan = machine.plan_for(machine.wanted())
+            what = "too small for it now" if machine.wanted() == inst["alias"] else machine.wanted() + " chosen"
+            rows.append(("⚠ " + what, f"needs {plan.memory_mb / 1024:.1f} GB: m then Enter resizes"))
+    else:
+        plan = machine.plan_for(machine.wanted())
+        rows += [("model (c creates)", f"{plan.model.label} · {plan.speed} (estimate)"),
+                 ("VM size", f"{plan.cpus} vCPUs · {plan.memory_mb / 1024:.1f} GB · {plan.disk_gb} GB disk · "
+                             f"{plan.context:,} tokens context")]
+    rows += [("SSH · API", f"127.0.0.1:{vm.consts.VM_SSH_PORT} · {vm.base_url()}"), ("connection", vm.CONNECT)]
+    return rows
+
+
+def model_picker(canvas: Canvas, screen: Rect, plans: List[vm_plan.Plan], selected: int,
+                 installed: Optional[str], recommended: Optional[str]) -> None:
+    """Every local model: speed and what it is for; those this PC cannot run greyed, with why."""
+    rows = []
+    for p in plans:
+        tag = " (installed)" if p.model.alias == installed else (" (recommended)" if p.model.alias == recommended
+                                                                  else "")
+        detail = p.reason if not p.ok else (p.warning or p.model.about)
+        rows.append((p.model.label + tag, p.speed, detail, p))
+    name_w = max(len(r[0]) for r in rows) + 2
+    speed_w = max(len(r[1]) for r in rows) + 2
+    width = min(screen.w - 4, name_w + speed_w + max(len(r[2]) for r in rows) + 6)
+    rect = overlays.popup_rect(screen, width, len(rows) + 6)
+    inner = molecules.frame(canvas, rect, "Local model · sized for this PC", True, popup=True)
+    for i, (name, speed, detail, p) in enumerate(rows):
+        y = inner.y + i
+        if i == selected:
+            canvas.put(inner.x - 1, y, " " * (inner.w + 1), theme.SELECTED_FOCUSED)
+            canvas.put(inner.x - 1, y, theme.ICON_SELECT, theme.SELECTED_FOCUSED)
+        bg = theme.RAISED
+        base = theme.SELECTED_FOCUSED if i == selected else (theme.POPUP if p.ok else theme.FAINT.on(bg))
+        canvas.put(inner.x, y, truncate(name, name_w - 1), base)
+        speed_style = base if i == selected else (
+            theme.FAINT.on(bg) if not p.ok else theme.WARN.on(bg) if p.warning else theme.OK.on(bg))
+        canvas.put(inner.x + name_w, y, speed, speed_style)
+        detail_style = base if i == selected else (
+            theme.FAINT.on(bg) if not p.ok else theme.WARN.on(bg) if p.warning else theme.MUTED.on(bg))
+        canvas.put(inner.x + name_w + speed_w, y, truncate(detail, inner.w - name_w - speed_w), detail_style)
+    y = inner.y + len(rows) + 1
+    canvas.put(inner.x, y, truncate("Speeds are estimates for this PC (k measures the installed model).", inner.w),
+               theme.MUTED.on(theme.RAISED))
+    canvas.put(inner.x, y + 1, truncate("↑ ↓ choose · Enter use it (resizes the VM if needed) · Esc cancel",
+                                        inner.w), theme.MUTED.on(theme.RAISED))

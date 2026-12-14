@@ -46,7 +46,8 @@ def parse_args(argv: Optional[List[str]]) -> argparse.Namespace:
     p.add_argument("--page", choices=sorted(PAGES), default=None, help="page to open first")
     p.add_argument("--summary", action="store_true", help="print the runs and exit")
     p.add_argument("--check-keys", action="store_true", help="check every API key and exit")
-    p.add_argument("--vm", choices=("create", "start", "stop", "tunnel", "status", "destroy", "repair"),
+    p.add_argument("--vm-model", metavar="ALIAS", help="with --vm create/model: the local model (see --vm status)")
+    p.add_argument("--vm", choices=("create", "start", "stop", "tunnel", "status", "destroy", "repair", "model"),
                    help="manage the local LLM VM without the viewer (tunnel: stays open until Ctrl+C)")
     return p.parse_args(argv)
 
@@ -74,7 +75,8 @@ class Launcher:
         out = [ModelChoice(label, model, url, ready, "" if ready else "no key: add one on 4 Keys")
                for label, model, url, ready in bridge.model_options()]
         made = self.vm.key() is not None
-        out.append(ModelChoice(f"{vm.MODEL_ALIAS} (local VM)", vm.MODEL_ALIAS, vm.base_url(), made,
+        alias = self.vm.model_alias()
+        out.append(ModelChoice(f"{alias} (local VM)", alias, vm.base_url(), made,
                                "starts the VM and its tunnel if needed" if made else "create it first on 5 VM",
                                local_vm=True))
         return out
@@ -135,7 +137,7 @@ def services(extra: List[str], machine: Optional[vm.LlmVm] = None) -> Services:
         start_live=launcher.rerun,
         key_page=lambda name: keys.help_for(name).page,
         vm=machine,
-        vm_chat=vm.chat,
+        vm_chat=lambda key, prompt: vm.chat(key, prompt, machine.model_alias()),
         tasks=launcher.tasks,
         models=launcher.models,
         new_run=launcher.new_run,
@@ -146,9 +148,19 @@ def machine() -> vm.LlmVm:
     return vm.LlmVm(VM_DIR)
 
 
-def vm_command(action: str) -> int:
+def vm_command(action: str, model: Optional[str] = None) -> int:
     """``--vm ACTION``: the VM page's jobs, printed as they go."""
     m = machine()
+    if model:
+        try:
+            m.choose(model)
+        except ValueError as exc:
+            print(f"Error: {model}: {exc}", file=sys.stderr)
+            return 1
+    if action == "status":
+        for p in m.plans():
+            mark = theme.ICON_OK if p.ok else theme.ICON_ERR
+            print(f"{mark} {p.model.alias:11s} {p.speed:22s} {p.reason or p.warning or p.model.about}")
     missing = m.missing_tools()
     if missing and action != "status":
         print(f"Error: missing tools: {', '.join(missing)}", file=sys.stderr)
@@ -180,7 +192,7 @@ def vm_command(action: str) -> int:
         if st.model:
             print("The tunnel closes with this command: use --vm tunnel, or the VM page (t), to keep it open.")
     if action == "tunnel" and st.tunnel:
-        print(f"Tunnel open: {vm.base_url()} (model {vm.MODEL_ALIAS}); Ctrl+C closes it.")
+        print(f"Tunnel open: {vm.base_url()} (model {m.model_alias()}); Ctrl+C closes it.")
         try:
             while m.tunnel is not None and m.tunnel.poll() is None:
                 time.sleep(1)
@@ -238,7 +250,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.check_keys:
             return check_all_keys()
         if args.vm:
-            return vm_command(args.vm)
+            return vm_command(args.vm, args.vm_model)
         machine_ = machine()
         live = Launcher(machine_).start(args.run, args.model_name, args.provider_url) if args.run else None
     except bridge.BridgeError as exc:

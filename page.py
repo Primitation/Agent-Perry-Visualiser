@@ -30,6 +30,7 @@ import overlays
 import project_views
 import run_views
 import theme
+import vm_plan
 import vm_views
 from canvas import Canvas, Rect
 from keymap import Binding, Keymap
@@ -81,7 +82,8 @@ KEYMAPS = {
         Binding(("u",), "reload", "Reload", "Read the keys again from .env and the environment"),
     ] + _COMMON),
     VM: Keymap([
-        Binding(("c",), "vm_create", "Create", "Create the VM: Debian, llama.cpp, Qwen3-0.6B, key, tunnel"),
+        Binding(("m",), "vm_model", "Model", "Choose the local model: speed and fit for this PC"),
+        Binding(("c",), "vm_create", "Create", "Create the VM sized for this PC: Debian, llama.cpp, the model, key, tunnel"),
         Binding(("s",), "vm_power", "Start/Stop", "Start the VM (and its tunnel), or shut it down"),
         Binding(("t",), "vm_tunnel", "Tunnel", "Open or close the SSH tunnel to the LLM"),
         Binding(("k",), "vm_chat", "Test", "Send one short prompt with the key and show the reply"),
@@ -198,7 +200,7 @@ class Viewer:
             "vm_create": self._vm_job("create"), "vm_power": self._vm_power, "vm_tunnel": self._vm_tunnel,
             "vm_chat": self._vm_chat, "vm_repair": self._vm_job("repair"), "vm_destroy": self._vm_destroy,
             "vm_probe": lambda _k: self._vm_probe(force=True),
-            "new_run": self._new_run, "check_all": self._check_all,
+            "new_run": self._new_run, "check_all": self._check_all, "vm_model": self._vm_model,
         }
         self.pick_stage = ""                      # "task" or "model" while the picker is open
         self.pick_tasks: List[TaskChoice] = []
@@ -211,6 +213,7 @@ class Viewer:
         self._vm_probing = False
         self._vm_probed = -1e9
         self._vm_confirm = 0.0
+        self.vm_plans: List[vm_plan.Plan] = []
         if start_tab == KEYS:
             self._load_keys()
         if start_tab == PROJECT:
@@ -252,6 +255,9 @@ class Viewer:
             return self._palette_key(key)
         if self.overlay == "picker":
             self._picker_key(key)
+            return True
+        if self.overlay == "vm_model":
+            self._vm_model_key(key)
             return True
         if self.overlay in ("add", "management"):
             self._input_key(key)
@@ -602,6 +608,38 @@ class Viewer:
             self.say(f"{job.capitalize()}: see the steps on the left")
         return action
 
+    def _vm_model(self, _key: str) -> None:
+        if not self._vm_ready():
+            return
+        assert self.vm is not None
+        self.vm_plans = self.vm.plans()
+        wanted = self.vm.wanted()
+        self.pick = next((i for i, p in enumerate(self.vm_plans) if p.model.alias == wanted), 0)
+        self.overlay = "vm_model"
+
+    def _vm_model_key(self, key: str) -> None:
+        if key == k.ESC:
+            self.overlay = None
+        elif key in (k.UP, k.DOWN):
+            self.pick = _clamp(self.pick + (1 if key == k.DOWN else -1), 0, max(0, len(self.vm_plans) - 1))
+        elif key == k.ENTER and self.vm_plans and self.vm is not None:
+            plan = self.vm_plans[self.pick]
+            if not plan.ok:
+                self.say(f"{plan.model.label}: {plan.reason}", theme.WARN)
+                return
+            self.overlay = None
+            self.vm.choose(plan.model.alias)
+            inst = self.vm.installed()
+            if inst is None:
+                self.say(f"{plan.model.label} chosen: c creates the VM ({plan.memory_mb / 1024:.1f} GB, "
+                         f"{plan.cpus} vCPUs)")
+            elif inst["alias"] == plan.model.alias and not self.vm.needs_switch:
+                self.say(f"{plan.model.label} is already installed")
+            else:
+                self.vm.start_job("model")
+                self.say(f"{'Resizing for' if inst['alias'] == plan.model.alias else 'Switching to'} "
+                         f"{plan.model.label}: see the steps on the left")
+
     def _vm_power(self, key: str) -> None:
         if self.vm is not None:
             self._vm_job("stop" if self.vm.status.running else "start")(key)
@@ -764,6 +802,11 @@ class Viewer:
             self._draw_input(canvas, screen)
         elif self.overlay == "picker":
             self._draw_picker(canvas, screen)
+        elif self.overlay == "vm_model" and self.vm is not None:
+            inst = self.vm.installed()
+            rec = vm_plan.recommended(self.vm.host, self.vm.paths.base.exists())
+            vm_views.model_picker(canvas, screen, self.vm_plans, self.pick, inst["alias"] if inst else None,
+                                  rec.model.alias if rec else None)
         return canvas
 
     def _header(self, canvas: Canvas, rect: Rect) -> None:

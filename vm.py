@@ -29,17 +29,17 @@ import time
 import urllib.error
 import urllib.request
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
 import consts
+import vm_plan
 
 # --------------------------------------------------------------- what is installed
 CONNECT = "qemu:///session"
 NAME = "agent-perry-llm"
 RUN_KEY_ENV = "LLM_API_KEY"   # how the agent receives the key for a custom URL
-MODEL_ALIAS = "qwen3-0.6b"
 
 IMAGE_URL = "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2"
 IMAGE_SUMS_URL = "https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS"
@@ -48,8 +48,6 @@ IMAGE_NAME = "debian-13-genericcloud-amd64.qcow2"
 LLAMA_URL = ("https://github.com/ggml-org/llama.cpp/releases/download/b13263/"
              "llama-b13263-bin-ubuntu-x64.tar.gz")
 LLAMA_SHA256 = "b4cf70ee8598335b5b22c8a6b31f83470a2504095180a5bd9793ed9aa655443d"
-MODEL_URL = "https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf"
-MODEL_SHA256 = "9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031"
 
 # Step states (drawn by vm_views with the theme's glyphs).
 TODO, RUNNING, DONE, FAILED, SKIPPED = "todo", "running", "done", "failed", "skipped"
@@ -86,6 +84,10 @@ class Paths:
     @property
     def api_key(self) -> Path:
         return self.root / "api-key"
+
+    @property
+    def state(self) -> Path:
+        return self.root / "vm.json"
 
     @property
     def log(self) -> Path:
@@ -131,11 +133,11 @@ def tunnel_command(paths: Paths) -> List[str]:
                               "debian@127.0.0.1"]
 
 
-def virt_install(paths: Paths) -> List[str]:
+def virt_install(paths: Paths, plan: vm_plan.Plan) -> List[str]:
     """Define and boot the VM: no graphics, serial console, SSH on 127.0.0.1 only."""
     return [
         "virt-install", "--connect", CONNECT, "--name", NAME,
-        "--memory", str(consts.VM_MEMORY_MB), "--vcpus", str(consts.VM_CPUS), "--cpu", "host-passthrough",
+        "--memory", str(plan.memory_mb), "--vcpus", str(plan.cpus), "--cpu", "host-passthrough",
         "--osinfo", "debian13", "--import",
         "--disk", f"path={paths.disk},format=qcow2,bus=virtio",
         "--disk", f"path={paths.seed},device=cdrom",
@@ -176,12 +178,14 @@ def meta_data() -> str:
     return f"instance-id: {NAME}-{int(time.time())}\nlocal-hostname: llm-vm\n"
 
 
-def provision_script() -> str:
+def provision_script(plan: vm_plan.Plan) -> str:
     """Run as root in the VM (idempotent): llama.cpp, the model, a hardened service.
 
     Downloads are checked against pinned SHA-256 sums. The API key was put
     in /root/llm-vm.key beforehand; it moves to /etc/llama/env (0640).
+    Only the planned model is kept: other GGUF files are deleted.
     """
+    model = plan.model
     return f"""set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 cloud-init status --wait >/dev/null 2>&1 || true
@@ -199,11 +203,12 @@ if [ ! -x /opt/llama/bin/llama-server ]; then
   install -d /opt/llama/bin && cp -a "$dir"/. /opt/llama/bin/
   rm -rf /tmp/llama-x /tmp/llama.tgz
 fi
-if [ ! -f /var/lib/llama/model.gguf ]; then
-  echo "== model (Qwen3-0.6B Q8_0, 640 MB)"
-  curl -fL --progress-bar -o /var/lib/llama/model.part {MODEL_URL} 2>&1 | tr '\\r' '\\n' | tail -1
-  echo "{MODEL_SHA256}  /var/lib/llama/model.part" | sha256sum -c --quiet
-  mv /var/lib/llama/model.part /var/lib/llama/model.gguf && chown llama:llama /var/lib/llama/model.gguf
+find /var/lib/llama -maxdepth 1 \\( -name '*.gguf' -o -name '*.part' \\) ! -name '{model.file}' -delete
+if [ ! -f /var/lib/llama/{model.file} ]; then
+  echo "== model ({model.label}, {model.size / 1e9:.1f} GB)"
+  curl -fL --progress-bar -o /var/lib/llama/model.part {model.url} 2>&1 | tr '\\r' '\\n' | tail -1
+  echo "{model.sha256}  /var/lib/llama/model.part" | sha256sum -c --quiet
+  mv /var/lib/llama/model.part /var/lib/llama/{model.file} && chown llama:llama /var/lib/llama/{model.file}
 fi
 if [ -f /root/llm-vm.key ]; then
   install -d -m 750 -g llama /etc/llama
@@ -221,8 +226,8 @@ User=llama
 Group=llama
 EnvironmentFile=/etc/llama/env
 Environment=LD_LIBRARY_PATH=/opt/llama/bin
-ExecStart=/opt/llama/bin/llama-server -m /var/lib/llama/model.gguf --alias {MODEL_ALIAS} \\
-  --host 127.0.0.1 --port {consts.VM_LLM_PORT} -c {consts.VM_CONTEXT} -t {consts.VM_CPUS} \\
+ExecStart=/opt/llama/bin/llama-server -m /var/lib/llama/{model.file} --alias {model.alias} \\
+  --host 127.0.0.1 --port {consts.VM_LLM_PORT} -c {plan.context} -t {plan.cpus} \\
   --jinja --reasoning off
 Restart=on-failure
 NoNewPrivileges=yes
@@ -272,6 +277,8 @@ CREATE_STEPS = ["Download Debian image", "Check image (SHA-512)", "SSH key", "AP
                 "Disk", "Define and boot", "Wait for SSH", "Install llama.cpp + model", "Open tunnel",
                 "Test the key"]
 START_STEPS = ["Boot", "Wait for SSH", "Open tunnel", "Test the key"]
+MODEL_STEPS = ["Close tunnel", "Shut down", "Resize VM", "Boot", "Wait for SSH", "Install llama.cpp + model",
+               "Open tunnel", "Test the key"]
 
 
 class LlmVm:
@@ -280,8 +287,12 @@ class LlmVm:
     def __init__(self, root: Path, runner: Runner = run_command,
                  http: Optional[Callable[[str, str], Tuple[int, str]]] = None,
                  download: Optional[Callable[[str, Path, Callable[[str], None]], None]] = None,
-                 spawn: Callable[[List[str]], subprocess.Popen] = None):  # type: ignore[assignment]
+                 spawn: Callable[[List[str]], subprocess.Popen] = None,  # type: ignore[assignment]
+                 host: Optional[Callable[[], vm_plan.Host]] = None):
         self.paths = Paths(root)
+        self._detect = host or (lambda: vm_plan.detect_host(root))
+        self.host = self._detect()
+        self.job_plan: Optional[vm_plan.Plan] = None
         self.run = runner
         self.http = http or _http_get
         self.download = download or _download
@@ -300,6 +311,68 @@ class LlmVm:
                 self.log.append(line[9:] if line[:2].isdigit() else line)
         except OSError:
             pass
+
+    # ------------------------------------------------------------ model and size
+    def _state(self) -> Dict:
+        try:
+            data = json.loads(self.paths.state.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _save_state(self, **changes) -> None:
+        data = {**self._state(), **changes}
+        self.paths.root.mkdir(parents=True, exist_ok=True)
+        self.paths.state.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+    def plans(self) -> List[vm_plan.Plan]:
+        """Every model on this PC (refreshes the host: RAM and disk change)."""
+        self.host = self._detect()
+        return vm_plan.plans(self.host, self.paths.base.exists())
+
+    def plan_for(self, alias: str) -> vm_plan.Plan:
+        model = vm_plan.model_by_alias(alias) or vm_plan.MODELS[0]
+        return vm_plan.plan(model, self.host, self.paths.base.exists())
+
+    def installed(self) -> Optional[Dict]:
+        """What runs in the VM now: alias, memory_mb, cpus, context (None before the first install)."""
+        found = self._state().get("installed")
+        return found if isinstance(found, dict) and found.get("alias") else None
+
+    def wanted(self) -> str:
+        """The model chosen on the page, else the installed one, else the recommended one."""
+        alias = self._state().get("wanted")
+        if alias and vm_plan.model_by_alias(alias):
+            return alias
+        if self.installed():
+            return self.installed()["alias"]  # type: ignore[index]
+        rec = vm_plan.recommended(self.host, self.paths.base.exists())
+        return rec.model.alias if rec else vm_plan.DEFAULT_ALIAS
+
+    def model_alias(self) -> str:
+        """The model name runs should ask for."""
+        inst = self.installed()
+        return inst["alias"] if inst else self.wanted()
+
+    def choose(self, alias: str) -> vm_plan.Plan:
+        """Pick the model for the next create or switch; ValueError if it cannot run here."""
+        self.host = self._detect()
+        plan = self.plan_for(alias)
+        if not plan.ok:
+            raise ValueError(plan.reason)
+        self._save_state(wanted=alias)
+        return plan
+
+    @property
+    def needs_switch(self) -> bool:
+        """Another model is chosen, or the VM is smaller than this model needs now."""
+        inst = self.installed()
+        if inst is None:
+            return False
+        if inst["alias"] != self.wanted():
+            return True
+        plan = self.plan_for(inst["alias"])
+        return plan.ok and int(inst.get("memory_mb", 0)) < plan.memory_mb
 
     # ------------------------------------------------------------ queries
     @property
@@ -348,7 +421,12 @@ class LlmVm:
         with self._lock:
             if self.busy:
                 return False
-            plan = {"create": CREATE_STEPS, "start": START_STEPS, "repair": ["Wait for SSH",
+            if job in ("create", "model"):
+                self.job_plan = self.plan_for(self.wanted())
+            elif job == "repair":
+                inst = self.installed()
+                self.job_plan = self._installed_plan(inst) if inst else self.plan_for(self.wanted())
+            plan = {"create": CREATE_STEPS, "start": START_STEPS, "model": MODEL_STEPS, "repair": ["Wait for SSH",
                     "Install llama.cpp + model", "Open tunnel", "Test the key"],
                     "stop": ["Close tunnel", "Shut down"], "destroy": ["Close tunnel", "Remove VM", "Remove files"],
                     "tunnel": ["Open tunnel", "Test the key"]}[job]
@@ -356,6 +434,13 @@ class LlmVm:
             self.steps = [Step(n) for n in plan]
         threading.Thread(target=self._run_job, daemon=True).start()
         return True
+
+    def _installed_plan(self, inst: Dict) -> vm_plan.Plan:
+        """The plan as installed (the VM keeps its size until a switch)."""
+        base = self.plan_for(inst["alias"])
+        return vm_plan.Plan(base.model, True, "", int(inst.get("context", base.context)),
+                            int(inst.get("memory_mb", base.memory_mb)), int(inst.get("cpus", base.cpus)),
+                            base.disk_gb, base.tokens_per_s)
 
     def _run_job(self) -> None:
         actions = {
@@ -365,8 +450,14 @@ class LlmVm:
             "Wait for SSH": self._wait_ssh, "Install llama.cpp + model": self._provision,
             "Open tunnel": self._open_tunnel, "Test the key": self._test_key,
             "Close tunnel": lambda s: self.close_tunnel(), "Shut down": self._shutdown,
-            "Remove VM": self._undefine, "Remove files": self._remove_files,
+            "Remove VM": self._undefine, "Remove files": self._remove_files, "Resize VM": self._resize,
         }
+        if self.job in ("create", "model") and self.job_plan is not None and not self.job_plan.ok:
+            self.job_error = f"{self.job_plan.model.label} cannot run on this PC: {self.job_plan.reason}"
+            for step in self.steps:
+                step.state = SKIPPED
+            self._log(f"✗ {self.job_error}")
+            return
         self._log(f"── {self.job}")
         for step in self.steps:
             step.state = RUNNING
@@ -461,13 +552,13 @@ class LlmVm:
         if self.paths.disk.exists():
             return SKIPPED
         self._must(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", str(self.paths.base.resolve()),
-                    str(self.paths.disk), f"{consts.VM_DISK_GB}G"])
+                    str(self.paths.disk), f"{self._plan().disk_gb}G"])
         return None
 
     def _define(self, step: Step) -> Optional[str]:
         if self.run(virsh("domstate", NAME), None, 10)[0] == 0:
             return self._boot(step)
-        self._must(virt_install(self.paths), timeout=180)
+        self._must(virt_install(self.paths, self._plan()), timeout=180)
         return None
 
     def _boot(self, step: Step) -> Optional[str]:
@@ -493,9 +584,36 @@ class LlmVm:
         if not key:
             raise RuntimeError("llm-vm/api-key is missing: create the VM again")
         self._must(ssh(self.paths, "sudo install -m 600 /dev/stdin /root/llm-vm.key"), key + "\n", 30)
-        out = self._must(ssh(self.paths, "sudo bash -s"), provision_script(), consts.VM_PROVISION_TIMEOUT)
+        plan = self._plan()
+        step.detail = f"{plan.model.label} · {plan.context:,} tokens context"
+        out = self._must(ssh(self.paths, "sudo bash -s"), provision_script(plan), consts.VM_PROVISION_TIMEOUT)
         for line in out.splitlines()[-6:]:
             self._log("  " + line)
+        self._save_state(installed={"alias": plan.model.alias, "memory_mb": plan.memory_mb, "cpus": plan.cpus,
+                                    "context": plan.context}, wanted=plan.model.alias)
+        return None
+
+    def _plan(self) -> vm_plan.Plan:
+        return self.job_plan or self.plan_for(self.wanted())
+
+    def _resize(self, step: Step) -> Optional[str]:
+        """Memory, vCPUs and disk to the plan (the VM is off; cloud-init grows the partition)."""
+        plan = self._plan()
+        out = self._must(virsh("dominfo", NAME))
+        info = {k.strip(): v.strip() for k, _, v in (ln.partition(":") for ln in out.splitlines())}
+        old_kib = int((info.get("Max memory") or "0 KiB").split()[0])
+        old_cpus = int(info.get("CPU(s)") or 0)
+        new_kib = plan.memory_mb * 1024
+        mem = [virsh("setmaxmem", NAME, f"{new_kib}K", "--config"), virsh("setmem", NAME, f"{new_kib}K", "--config")]
+        cpus = [virsh("setvcpus", NAME, str(plan.cpus), "--config", "--maximum"),
+                virsh("setvcpus", NAME, str(plan.cpus), "--config")]
+        for cmd in (mem if new_kib >= old_kib else mem[::-1]) + (cpus if plan.cpus >= old_cpus else cpus[::-1]):
+            self._must(cmd)
+        code, out = self.run(["qemu-img", "info", "--output", "json", str(self.paths.disk)], None, 30)
+        size = json.loads(out).get("virtual-size", 0) if code == 0 else 0
+        if size and size < plan.disk_gb * 1024 ** 3:
+            self._must(["qemu-img", "resize", "-q", str(self.paths.disk), f"{plan.disk_gb}G"])
+        step.detail = f"{plan.cpus} vCPUs · {plan.memory_mb / 1024:.1f} GB · {plan.disk_gb} GB disk"
         return None
 
     def _open_tunnel(self, step: Step) -> Optional[str]:
@@ -548,7 +666,7 @@ class LlmVm:
 
     def _remove_files(self, step: Step) -> Optional[str]:
         """Everything but the downloaded base image (kept for the next create)."""
-        for path in (self.paths.disk, self.paths.seed, self.paths.known_hosts, self.paths.api_key):
+        for path in (self.paths.disk, self.paths.seed, self.paths.known_hosts, self.paths.api_key, self.paths.state):
             if path.exists():
                 path.unlink()
         shutil.rmtree(self.paths.cloud_init, ignore_errors=True)
@@ -591,9 +709,9 @@ def _download(url: str, dest: Path, progress: Callable[[str], None]) -> None:
             progress(f"{mb:.0f} / {total / 1e6:.0f} MB" if total else f"{mb:.0f} MB")
 
 
-def chat(key: str, prompt: str) -> Tuple[int, str, float]:
+def chat(key: str, prompt: str, model: str = "") -> Tuple[int, str, float]:
     """One tiny completion through the tunnel: (status, text, seconds)."""
-    body = json.dumps({"model": MODEL_ALIAS, "max_tokens": 24, "temperature": 0,
+    body = json.dumps({"model": model or "local", "max_tokens": 24, "temperature": 0,
                        "messages": [{"role": "user", "content": prompt}]}).encode()
     req = urllib.request.Request(base_url() + "/chat/completions", data=body, method="POST",
                                  headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
@@ -607,15 +725,3 @@ def chat(key: str, prompt: str) -> Tuple[int, str, float]:
         return exc.code, "", time.monotonic() - started
     except (urllib.error.URLError, OSError, ValueError, KeyError) as exc:
         return 0, str(exc), time.monotonic() - started
-
-
-@dataclass
-class Settings:
-    """The VM's size and ports, as shown on the page."""
-
-    rows: Dict[str, str] = field(default_factory=lambda: {
-        "connection": CONNECT, "vCPUs · memory": f"{consts.VM_CPUS} · {consts.VM_MEMORY_MB // 1024} GB",
-        "disk": f"{consts.VM_DISK_GB} GB (overlay on the Debian image)",
-        "SSH": f"127.0.0.1:{consts.VM_SSH_PORT}", "API (tunnel)": base_url(),
-        "model": f"{MODEL_ALIAS} · {consts.VM_CONTEXT:,} tokens context",
-    })
