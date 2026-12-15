@@ -51,4 +51,7 @@ VM_TUNNEL_SETTLE = 1.5
 VM_CHAT_TIMEOUT = 120.0
 VM_PROBE_SECONDS = 10.0     # VM page: probe libvirt / ssh / server this often
 DUMP_TIMEOUT = 600.0         # moulinette dump (downloads its dataset on first use)
+# Python the moulinette runs on: it is written for 3.12 (its lock has no numpy wheel for
+# newer ones, and it patches multiprocess internals older ones lack). It pins none itself.
+MOULINETTE_PYTHON = "3.12"
 PICKER_ROWS = 14            # New run picker: rows shown before it scrolls

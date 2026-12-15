@@ -205,7 +205,8 @@ def dump_task(benchmark: str, output: Path) -> Path:
         raise BridgeError("no moulinette folder next to the project")
     output.parent.mkdir(parents=True, exist_ok=True)
     try:
-        proc = subprocess.run(["uv", "run", "moulinette_eval", "dump", benchmark, "--output", str(output)],
+        proc = subprocess.run(["uv", "run", "--python", consts.MOULINETTE_PYTHON,
+                               "moulinette_eval", "dump", benchmark, "--output", str(output)],
                               cwd=folder, capture_output=True, text=True, timeout=consts.DUMP_TIMEOUT)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise BridgeError(f"moulinette dump failed: {exc}") from exc
