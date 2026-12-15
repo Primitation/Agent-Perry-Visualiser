@@ -24,6 +24,7 @@ import secrets
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -98,9 +99,21 @@ class Paths:
 Runner = Callable[[Sequence[str], Optional[str], float], Tuple[int, str]]
 
 
+def system_env() -> Dict[str, str]:
+    """The environment without the viewer's virtualenv. ``uv run`` puts the project's
+    ``.venv/bin`` first on PATH, so system tools written in Python (virt-install's
+    ``#!/usr/bin/env python3``) would run on it and miss their modules (``gi``)."""
+    env = {k: v for k, v in os.environ.items() if k not in ("VIRTUAL_ENV", "PYTHONHOME", "PYTHONPATH")}
+    venvs = {str(Path(p, "bin")) for p in (sys.prefix, os.environ.get("VIRTUAL_ENV", "")) if p}
+    if sys.prefix != sys.base_prefix or os.environ.get("VIRTUAL_ENV"):
+        env["PATH"] = os.pathsep.join(d for d in env.get("PATH", "").split(os.pathsep)
+                                      if d and os.path.normpath(d) not in venvs)
+    return env
+
+
 def run_command(cmd: Sequence[str], stdin: Optional[str] = None, timeout: float = 60.0) -> Tuple[int, str]:
     """Run ``cmd`` (C locale, so libvirt answers in English); return (code, output)."""
-    env = {**os.environ, "LC_ALL": "C", "LANG": "C"}
+    env = {**system_env(), "LC_ALL": "C", "LANG": "C"}
     try:
         proc = subprocess.run(list(cmd), input=stdin, capture_output=True, text=True, timeout=timeout,
                               env=env, errors="replace")

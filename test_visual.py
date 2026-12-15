@@ -501,6 +501,20 @@ class ViewerTest(unittest.TestCase):
 import hashlib  # noqa: E402
 
 import vm  # noqa: E402
+from unittest import mock  # noqa: E402
+
+
+class SystemEnvTest(unittest.TestCase):
+    def test_virtualenv_left_out(self) -> None:
+        """virt-install (#!/usr/bin/env python3) must not run on the viewer's venv."""
+        venv = "/proj/.venv"
+        environ = {"PATH": os.pathsep.join([venv + "/bin", "/usr/local/bin", "/usr/bin"]),
+                   "VIRTUAL_ENV": venv, "HOME": "/home/me"}
+        with mock.patch.dict(os.environ, environ, clear=True):
+            env = vm.system_env()
+        self.assertEqual(env["PATH"], os.pathsep.join(["/usr/local/bin", "/usr/bin"]))
+        self.assertNotIn("VIRTUAL_ENV", env)
+        self.assertEqual(env["HOME"], "/home/me")
 
 
 class FakeTunnel:
